@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import GEMINI_MODELS, analyze_edition_for_users, classify_chunk, discover_editions, find_part_ii_link, find_part_ii_links, gemini_json, publication_key, split_text_for_retry, user_theme_signature
+from worker.ingest import GEMINI_MODELS, analyze_edition_for_users, classify_chunk, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -23,6 +23,26 @@ class EditionDiscoveryTests(unittest.TestCase):
           <a href="mostra_edicao.php?session=EXTRA2">Parte II (Poder Legislativo) EDIÇÃO EXTRA</a>
         </body></html>
         """
+
+    def test_is_weekday_rejects_saturday_and_sunday(self):
+        self.assertTrue(is_weekday(date(2026, 11, 27)))  # sexta
+        self.assertFalse(is_weekday(date(2026, 11, 28)))  # sábado
+        self.assertFalse(is_weekday(date(2026, 11, 29)))  # domingo
+
+    def test_extra_scan_dates_never_include_weekends(self):
+        # Segunda-feira: consulta sexta-feira (último dia útil) e segunda-feira.
+        self.assertEqual(
+            extra_scan_dates(date(2026, 11, 30)),
+            [date(2026, 11, 27), date(2026, 11, 30)],
+        )
+        # Terça-feira: consulta segunda e terça.
+        self.assertEqual(
+            extra_scan_dates(date(2026, 12, 1)),
+            [date(2026, 11, 30), date(2026, 12, 1)],
+        )
+        # Se chamado em fim de semana, não retorna datas para pesquisa.
+        self.assertEqual(extra_scan_dates(date(2026, 11, 28)), [])
+        self.assertEqual(extra_scan_dates(date(2026, 11, 29)), [])
 
     def test_regular_link_is_not_confused_with_extra_or_executive(self):
         result = find_part_ii_link(self.html, self.base_url, "regular")
