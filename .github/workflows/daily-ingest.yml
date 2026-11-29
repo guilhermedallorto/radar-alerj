@@ -32,10 +32,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      - name: Ignorar fins de semana no horário de Brasília
+        id: weekday-check
+        run: |
+          weekday="$(TZ=America/Sao_Paulo date +%u)"
+          if [ "$weekday" -ge 6 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Hoje é sábado ou domingo em America/Sao_Paulo; coleta ignorada."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Baixar código
+        if: steps.weekday-check.outputs.skip != 'true'
         uses: actions/checkout@v7
 
       - name: Diagnóstico do disparo e dos fusos
+        if: steps.weekday-check.outputs.skip != 'true'
         env:
           RADAR_EVENT_NAME: ${{ github.event_name }}
           RADAR_SCAN_MODE: ${{ inputs.scan_mode || 'both' }}
@@ -48,17 +61,6 @@ jobs:
           echo "Horário de Brasília: $(TZ=America/Sao_Paulo date '+%Y-%m-%d %H:%M:%S %Z')"
           echo "GitHub Run ID: ${{ github.run_id }}"
           echo "Branch: ${{ github.ref }}"
-
-      - name: Ignorar fins de semana no horário de Brasília
-        id: weekday-check
-        run: |
-          weekday="$(TZ=America/Sao_Paulo date +%u)"
-          if [ "$weekday" -ge 6 ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Hoje é sábado ou domingo em America/Sao_Paulo; coleta ignorada."
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Preparar Python
         if: steps.weekday-check.outputs.skip != 'true'
