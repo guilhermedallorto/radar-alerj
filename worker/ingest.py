@@ -2234,6 +2234,21 @@ def process_source(source: dict[str, Any]) -> None:
         raise
 
 
+
+def is_weekday(day: date) -> bool:
+    """True para segunda a sexta-feira."""
+    return day.weekday() < 5
+
+
+def extra_scan_dates(today_local: date) -> list[date]:
+    """Retorna hoje e o último dia útil anterior, sem consultar datas de fim de semana."""
+    if not is_weekday(today_local):
+        return []
+    previous_business_day = today_local - timedelta(days=1)
+    while not is_weekday(previous_business_day):
+        previous_business_day -= timedelta(days=1)
+    return [previous_business_day, today_local]
+
 def process() -> None:
     mode = os.getenv("EDITION_SCAN_MODE", "regular").strip().lower()
 
@@ -2247,6 +2262,14 @@ def process() -> None:
         raise RuntimeError(
             "EDITION_SCAN_MODE deve ser regular, extra, both ou analysis."
         )
+
+    today_local = datetime.now(ZoneInfo(TZ)).date()
+    if not is_weekday(today_local):
+        print(
+            f"Coleta ignorada: hoje é {today_local.isoformat()} "
+            "(sábado ou domingo no fuso {TZ}); nenhuma consulta à IOERJ será feita."
+        )
+        return
 
     modes = ["regular", "extra"] if mode == "both" else [mode]
     failures = []
@@ -2265,17 +2288,22 @@ def process() -> None:
             raise RuntimeError(
                 "EDITION_TARGET_DATE só pode ser utilizado com EDITION_SCAN_MODE=regular."
             )
+        if not is_weekday(requested_date):
+            print(
+                f"Coleta ignorada: a data solicitada {requested_date.isoformat()} "
+                "é sábado ou domingo; nenhuma consulta à IOERJ será feita."
+            )
+            return
 
     for edition_type in modes:
         check_started_at = datetime.now(timezone.utc)
         today_local = datetime.now(ZoneInfo(TZ)).date()
         today = today_local.isoformat()
 
-        # A checagem das extras verifica ontem e hoje. Isso recupera a edição
-        # do dia anterior quando o agendador atrasar e a execução atravessar
-        # a meia-noite. A deduplicação por hash impede reprocessamento do PDF.
+        # A checagem de extras considera hoje e o último dia útil anterior.
+        # Datas de sábado e domingo nunca são consultadas; hashes deduplicam PDFs.
         scan_dates = (
-            [today_local - timedelta(days=1), today_local]
+            extra_scan_dates(today_local)
             if edition_type == "extra"
             else [requested_date] if requested_date is not None
             else [None]
