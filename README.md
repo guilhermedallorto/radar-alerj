@@ -4,8 +4,9 @@ Aplicação privada para acompanhar a **Parte II — Poder Legislativo** do Diá
 
 ## Funcionalidades
 
-- Coleta automática da edição regular, diariamente às **9h05** (`America/Sao_Paulo`).
-- Segunda verificação diária, às **22h**, para localizar e processar todas as edições extras da Parte II; mais de uma edição extra na mesma data é aceita e identificada separadamente.
+- Coleta automática da edição regular de segunda a sexta-feira, às **9h05** (`America/Sao_Paulo`).
+- Segunda verificação de segunda a sexta-feira, às **22h**, para localizar e processar todas as edições extras da Parte II; mais de uma edição extra na mesma data é aceita e identificada separadamente.
+- O workflow e o worker ignoram sábados e domingos. A verificação de edições extras considera hoje e o último dia útil anterior, sem consultar datas de fim de semana.
 - Extração dos documentos diretamente do visualizador oficial PDF.js; PDFs mantidos apenas temporariamente no workflow.
 - Segmentação do conteúdo em publicações individuais e armazenamento do texto integral para consulta.
 - Temas monitorados particulares de cada usuário autenticado.
@@ -54,7 +55,7 @@ O frontend utiliza `config.js` apenas com a URL do Supabase e a chave publicáve
 - `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY`;
 - `GEMINI_API_KEY`.
 
-Esses valores devem permanecer nos secrets do GitHub Actions ou do Supabase Edge Functions, conforme o componente que os utiliza. O nome do modelo é configurado pela variável `GEMINI_MODEL`; o valor utilizado neste projeto é `gemini-3.1-flash-lite`.
+Esses valores devem permanecer nos secrets do GitHub Actions ou do Supabase Edge Functions, conforme o componente que os utiliza. O worker usa exclusivamente `gemini-3.5-flash-lite` como modelo principal e `gemini-3.1-flash-lite` como alternativa.
 
 Mantenha o cadastro público desativado no Supabase Auth. Crie e gerencie as contas autorizadas manualmente.
 
