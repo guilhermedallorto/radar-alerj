@@ -13,6 +13,7 @@ Aplicação privada para acompanhar a **Parte II — Poder Legislativo** do Diá
 - Classificação, destaques, resumos e revisões separados por usuário, com proteção por Supabase RLS. As edições extras são pré-analisadas para cada conta que tenha temas cadastrados.
 - Histórico e acompanhamento visual separados para edições regulares e extras.
 - Pesquisa assistida por Gemini no acervo, com referências aos documentos oficiais.
+- Controle global de chamadas ao Gemini no PostgreSQL (intervalo mínimo de 8 segundos), com lotes adaptativos e subdivisão automática quando a resposta é truncada ou incompleta.
 
 ## Arquitetura
 
