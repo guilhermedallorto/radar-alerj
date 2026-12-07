@@ -1,10 +1,103 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] as const;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+async function callGemini(
+  supabase: any,
+  apiKey: string,
+  prompt: string,
+  maxOutputTokens = 2200,
+): Promise<string> {
+  const retryableStatuses = new Set([500, 502, 503, 504]);
+
+  for (const model of GEMINI_MODELS) {
+    let modelError = "";
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const { error: gateError } = await supabase.rpc(
+        "reserve_gemini_slot",
+        { p_interval_seconds: 12.0 },
+      );
+      if (gateError) {
+        throw new Error("Não foi possível reservar o intervalo da API Gemini: " + gateError.message);
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(
+          "https://generativelanguage.googleapis.com/v1beta/models/" +
+            encodeURIComponent(model) + ":generateContent",
+          {
+            method: "POST",
+            headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              generationConfig: { maxOutputTokens },
+            }),
+          },
+        );
+      } catch (error) {
+        modelError = "falha de rede: " + String(error);
+        if (attempt < 3) {
+          await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
+          continue;
+        }
+        break;
+      }
+
+      if (!response.ok) {
+        const detail = (await response.text()).slice(0, 700);
+        if (response.status === 429) {
+          modelError = "HTTP 429 (limite de uso): " + detail;
+          const { error: cooldownError } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: 60.0 });
+          if (cooldownError) console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError.message);
+          break;
+        }
+        if (!retryableStatuses.has(response.status)) {
+          throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
+        }
+        modelError = "HTTP " + response.status + ": " + detail;
+        if (attempt < 3) {
+          const retryAfter = Number(response.headers.get("Retry-After"));
+          const delay = Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 30000)
+            : Math.min(12000 * (2 ** (attempt - 1)), 30000);
+          await sleep(delay);
+          continue;
+        }
+        break;
+      }
+
+      const payload = await response.json();
+      const answer = (payload.candidates || [])
+        .flatMap((candidate: any) => candidate.content?.parts || [])
+        .filter((part: any) => typeof part.text === "string" && !part.thought)
+        .map((part: any) => part.text)
+        .join("\n")
+        .trim();
+      if (answer) {
+        console.log("Gemini respondeu com o modelo " + model + ".");
+        return answer;
+      }
+      modelError = "resposta sem texto utilizável";
+      break;
+    }
+
+    console.warn(
+      "Modelo Gemini " + model + " falhou (" + modelError +
+      "). " + (model === GEMINI_MODELS[0] ? "Acionando apenas o modelo secundário autorizado." : ""),
+    );
+  }
+
+  throw new Error("Os dois modelos Gemini configurados falharam.");
+}
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
@@ -84,7 +177,6 @@ Deno.serve(async (req: Request) => {
 
   const geminiKey = Deno.env.get("GEMINI_API_KEY");
   if (!geminiKey) return json({ error: "A chave da API Gemini ainda não foi configurada no Supabase." }, 503);
-  const geminiModel = Deno.env.get("GEMINI_MODEL") || "gemini-3.1-flash-lite";
 
   // Recupera datas das edições pelo identificador, sempre dentro do conjunto visível ao usuário.
   const editionIds = [...new Set(sources.map((s: any) => s.edition_id))];
@@ -102,50 +194,7 @@ PERGUNTA: ${question}
 PUBLICAÇÕES ENCONTRADAS:
 ${JSON.stringify(groundedSources)}`;
 
-const { error: rateLimitError } = await supabase.rpc(
-  "reserve_gemini_slot",
-  {
-    p_interval_seconds: 6.0,
-  },
-);
-
-if (rateLimitError) {
-  console.error(
-    "Não foi possível reservar o intervalo da API Gemini:",
-    rateLimitError,
-  );
-
-  return json({
-    error: "Não foi possível reservar o acesso ao serviço de IA. Tente novamente.",
-  }, 503);
-}
-
-  
-  const aiResponse = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
-    {
-      method: "POST",
-      headers: { "x-goog-api-key": geminiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: 2200 },
-      }),
-    },
-  );
-  if (!aiResponse.ok) {
-    const detail = (await aiResponse.text()).slice(0, 700);
-    return json({ error: `A API Gemini retornou HTTP ${aiResponse.status}: ${detail}` }, 502);
-  }
-  const aiData = await aiResponse.json();
-  const answer = (aiData.candidates || [])
-    .flatMap((candidate: any) => candidate.content?.parts || [])
-    .filter((part: any) => typeof part.text === "string" && !part.thought)
-    .map((part: any) => part.text)
-    .join("\n")
-    .trim();
-  if (!answer) {
-    return json({ error: "O Gemini não retornou uma resposta textual utilizável." }, 502);
-  }
+  const answer = await callGemini(supabase, geminiKey, prompt, 2200);
   return json({ answer, sources: groundedSources.map((s: any) => ({ ref: s.ref, title: s.title, kind: s.kind, editionDate: s.edition_date, editionType: s.edition_type, pageStart: s.page_start, pageEnd: s.page_end, sourceUrl: s.source_url, themes: s.themes })) });
 });
 

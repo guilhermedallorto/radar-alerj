@@ -8,6 +8,8 @@ const corsHeaders = {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"] as const;
+
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
     status,
@@ -25,47 +27,95 @@ async function sha256(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function callGemini(prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
+async function reserveGeminiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
+  const { error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
+  if (error) throw new Error("Não foi possível reservar o intervalo global da API Gemini: " + error.message);
+}
+
+async function callGemini(supabase: any, prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
   const apiKey = Deno.env.get("GEMINI_API_KEY");
   if (!apiKey) throw new Error("A chave GEMINI_API_KEY não está configurada nas Edge Functions do Supabase.");
-  const model = Deno.env.get("GEMINI_MODEL") || "gemini-3.1-flash-lite";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const generationConfig: Record<string, unknown> = { maxOutputTokens };
   if (jsonMode) generationConfig.responseMimeType = "application/json";
+  const retryableStatuses = new Set([500, 502, 503, 504]);
 
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig,
-      }),
-    });
+  for (const model of GEMINI_MODELS) {
+    let modelError = "";
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await reserveGeminiSlot(supabase, 12.0);
+      let response: Response;
+      try {
+        response = await fetch(
+          "https://generativelanguage.googleapis.com/v1beta/models/" +
+            encodeURIComponent(model) + ":generateContent",
+          {
+            method: "POST",
+            headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              generationConfig,
+            }),
+          },
+        );
+      } catch (error) {
+        modelError = "falha de rede: " + String(error);
+        if (attempt < 3) {
+          await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
+          continue;
+        }
+        break;
+      }
 
-    if (response.ok) {
-      const payload = await response.json();
-      const content = (payload.candidates || [])
-        .flatMap((candidate: any) => candidate.content?.parts || [])
-        .filter((part: any) => typeof part.text === "string" && !part.thought)
-        .map((part: any) => part.text)
-        .join("\n")
-        .trim();
-      if (!content) throw new Error("O Gemini não retornou texto utilizável para a análise temática.");
-      return content;
+      if (!response.ok) {
+        const detail = (await response.text()).slice(0, 600);
+        if (response.status === 429) {
+          modelError = "HTTP 429 (limite de uso): " + detail;
+          try { await reserveGeminiSlot(supabase, 60.0); }
+          catch (cooldownError) { console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError); }
+          break;
+        }
+        if (!retryableStatuses.has(response.status)) {
+          throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
+        }
+        modelError = "HTTP " + response.status + ": " + detail;
+        if (attempt < 3) {
+          const retryAfter = Number(response.headers.get("Retry-After"));
+          const delay = Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 30000)
+            : Math.min(12000 * (2 ** (attempt - 1)), 30000);
+          await sleep(delay);
+          continue;
+        }
+        break;
+      }
+
+      try {
+        const payload = await response.json();
+        const content = (payload.candidates || [])
+          .flatMap((candidate: any) => candidate.content?.parts || [])
+          .filter((part: any) => typeof part.text === "string" && !part.thought)
+          .map((part: any) => part.text)
+          .join("\n")
+          .trim();
+        if (!content) {
+          modelError = "resposta sem texto utilizável";
+          break;
+        }
+        console.log("Gemini respondeu com o modelo " + model + ".");
+        return content;
+      } catch (error) {
+        modelError = "resposta inválida: " + String(error);
+        break;
+      }
     }
 
-    const detail = (await response.text()).slice(0, 600);
-    if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 5) {
-      throw new Error(`Gemini HTTP ${response.status}: ${detail}`);
-    }
-    const retryAfter = Number(response.headers.get("Retry-After"));
-    const delay = Number.isFinite(retryAfter) && retryAfter > 0
-      ? Math.min(retryAfter * 1000, 15000)
-      : Math.min(1500 * (2 ** (attempt - 1)), 12000);
-    await sleep(delay);
+    console.warn(
+      "Modelo Gemini " + model + " falhou (" + modelError +
+      "). " + (model === GEMINI_MODELS[0] ? "Acionando apenas o modelo secundário autorizado." : ""),
+    );
   }
-  throw new Error("O Gemini não respondeu após as tentativas de repetição.");
+
+  throw new Error("Os dois modelos Gemini configurados falharam.");
 }
 
 function parseJsonResponse(text: string): any {
@@ -76,6 +126,34 @@ function parseJsonResponse(text: string): any {
   throw new Error("O Gemini não retornou uma lista JSON de classificações.");
 }
 
+const MAX_BATCH_PUBLICATIONS = 8;
+const MAX_BATCH_PROMPT_CHARACTERS = 16000;
+const MAX_PUBLICATION_TEXT_CHARACTERS = 1600;
+
+function buildPublicationBatches(publications: any[], themes: any[]): any[][] {
+  const fixedCharacters = 1800 + JSON.stringify(themes).length;
+  const payloadBudget = Math.max(2500, MAX_BATCH_PROMPT_CHARACTERS - fixedCharacters);
+  const batches: any[][] = [];
+  let current: any[] = [];
+  let currentCharacters = 0;
+  for (const publication of publications) {
+    const compact = {
+      publication_id: publication.id, type: publication.kind, title: publication.title,
+      organization: publication.organization, page_start: publication.page_start,
+      page_end: publication.page_end, text: cleanText(publication.body_text, MAX_PUBLICATION_TEXT_CHARACTERS),
+    };
+    const itemCharacters = JSON.stringify(compact).length;
+    if (current.length > 0 && (current.length >= MAX_BATCH_PUBLICATIONS || currentCharacters + itemCharacters > payloadBudget)) {
+      batches.push(current);
+      current = [];
+      currentCharacters = 0;
+    }
+    current.push(publication);
+    currentCharacters += itemCharacters;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return json({ error: "Método não permitido." }, 405);
@@ -249,10 +327,10 @@ Deno.serve(async (req: Request) => {
       priority: t.priority || 3,
     }));
     const classified = new Map<string, any>();
-    const batchSize = 10;
+    const publicationBatches = buildPublicationBatches(publications, themesForPrompt);
 
-    for (let offset = 0; offset < publications.length; offset += batchSize) {
-      const batch = publications.slice(offset, offset + batchSize);
+    for (let batchIndex = 0; batchIndex < publicationBatches.length; batchIndex++) {
+      const batch = publicationBatches[batchIndex];
       const compact = batch.map((p: any) => ({
         publication_id: p.id,
         type: p.kind,
@@ -260,7 +338,7 @@ Deno.serve(async (req: Request) => {
         organization: p.organization,
         page_start: p.page_start,
         page_end: p.page_end,
-        text: cleanText(p.body_text, 2600),
+        text: cleanText(p.body_text, MAX_PUBLICATION_TEXT_CHARACTERS),
       }));
       const prompt = `Você é um analista documental de um gabinete parlamentar. Classifique cada publicação exclusivamente em relação aos temas particulares deste usuário.
 
@@ -283,7 +361,7 @@ ${JSON.stringify(compact)}
 
 Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}]}.`;
 
-      const raw = await callGemini(prompt, 6000, true);
+      const raw = await callGemini(supabase, prompt, 6000, true);
       const items = parseJsonResponse(raw);
       const batchMap = new Map<string, any>();
       for (const item of items) {
@@ -316,8 +394,8 @@ Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":t
           reviewed_at: previousByPublication.get(publication.id)?.reviewed_at ?? null,
         });
       }
-      if (offset + batchSize < publications.length) await sleep(1200);
-      console.log(`Análise temática do usuário: lote ${Math.floor(offset / batchSize) + 1}/${Math.ceil(publications.length / batchSize)} concluído.`);
+      
+      console.log("Análise temática do usuário: lote " + (batchIndex + 1) + "/" + publicationBatches.length + " concluído (" + batch.length + " publicações).");
     }
 
     const matchRows = [...classified.values()];
@@ -346,7 +424,7 @@ Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":t
       });
       const summaryPrompt = `Elabore uma síntese personalizada da edição ${edition.edition_date} (${edition.edition_type === "extra" ? "EDIÇÃO EXTRA" : "edição regular"}) do Diário Oficial, Parte II — Poder Legislativo, para este usuário, considerando exclusivamente os temas e correspondências abaixo. Indique os assuntos que mais aparecem, sem inventar fatos. Escreva um único parágrafo institucional de 90 a 150 palavras.\n\nTEMAS DO USUÁRIO: ${JSON.stringify(themesForPrompt.map((t: any) => t.name))}\n\nDESTAQUES: ${JSON.stringify(topHighlights)}`;
       try {
-        summary = cleanText(await callGemini(summaryPrompt, 1100, false), 2600);
+        summary = cleanText(await callGemini(supabase, summaryPrompt, 1100, false), 2600);
       } catch (summaryError) {
         console.warn("A classificação terminou, mas a síntese personalizada não foi gerada:", summaryError);
       }
