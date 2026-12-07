@@ -34,11 +34,11 @@ SELECT_DATE = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_selecio
 TZ = "America/Sao_Paulo"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 
-# Intervalo mínimo global entre chamadas ao Gemini.
-# Corresponde a, no máximo, 12 requisições por minuto.
-GEMINI_INTERVAL_SECONDS = 5.0
+# O PostgreSQL impõe um intervalo mínimo global de 8 segundos entre chamadas
+# (aproximadamente 7,5 requisições por minuto), inclusive para outros clientes.
+GEMINI_INTERVAL_SECONDS = 8.0
 
-CHUNK_LIMIT = 14500
+CHUNK_LIMIT = 10000
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -844,6 +844,10 @@ def reserve_gemini_slot(
         )
 
 
+class GeminiResponseFormatError(RuntimeError):
+    """Resposta do modelo vazia, truncada ou incompatível com o JSON solicitado."""
+
+
 def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
     """Solicita JSON usando 3.5 Flash-Lite e, em caso de falha, 3.1 Flash-Lite."""
     payload = {
@@ -858,6 +862,8 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
     retryable_statuses = {500, 502, 503, 504}
     max_attempts = 3
     code_fence = chr(96) * 3
+    saw_format_failure = False
+    saw_non_format_failure = False
 
     for model in GEMINI_MODELS:
         endpoint = (
@@ -865,6 +871,8 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
             f"{model}:generateContent"
         )
         model_error = None
+        model_format_failure = False
+        model_non_format_failure = False
 
         for attempt in range(1, max_attempts + 1):
             reserve_gemini_slot(interval_seconds=GEMINI_INTERVAL_SECONDS)
@@ -883,8 +891,9 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 requests.exceptions.Timeout,
                 requests.exceptions.ConnectionError,
             ) as exc:
+                model_non_format_failure = True
                 if attempt < max_attempts:
-                    wait_seconds = min(30, 5 * (2 ** (attempt - 1)))
+                    wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
                     print(
                         f"Gemini sem resposta no modelo {model} "
                         f"({type(exc).__name__}); tentativa {attempt}/{max_attempts}. "
@@ -900,6 +909,8 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
 
             if not response.ok:
                 detail = response.text[:1500]
+                model_non_format_failure = True
+
                 if response.status_code == 429:
                     model_error = f"HTTP 429 (limite de uso): {detail}"
                     break
@@ -912,9 +923,9 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                         try:
                             wait_seconds = float(retry_after)
                         except (TypeError, ValueError):
-                            wait_seconds = min(30, 5 * (2 ** (attempt - 1)))
+                            wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
 
-                        wait_seconds = max(3, min(wait_seconds, 60))
+                        wait_seconds = max(8, min(wait_seconds, 90))
                         print(
                             f"Gemini temporariamente indisponível no modelo {model} "
                             f"(HTTP {response.status_code}); tentativa "
@@ -952,12 +963,10 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 ).strip()
 
                 if not output:
-                    feedback = data.get("promptFeedback", {}).get("blockReason")
-                    finish_reason = candidate.get("finishReason")
+                    finish_reason = candidate.get("finishReason") or "não informado"
                     raise ValueError(
                         "resposta sem texto utilizável "
-                        f"(bloqueio={feedback or 'não informado'}; "
-                        f"conclusão={finish_reason or 'sem candidato'})"
+                        f"(finishReason={finish_reason})"
                     )
 
                 candidate_json = output
@@ -980,10 +989,11 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 return parsed
 
             except Exception as exc:
-                candidate = candidates[0] if "candidates" in locals() and candidates else {}
+                candidate = candidates[0] if candidates else {}
                 finish_reason = candidate.get("finishReason") or "não informado"
-                usage = data.get("usageMetadata") if "data" in locals() and isinstance(data, dict) else {}
+                usage = data.get("usageMetadata") if isinstance(data, dict) else {}
                 output_tokens = (usage or {}).get("candidatesTokenCount", "não informado")
+                model_format_failure = True
                 model_error = (
                     f"resposta inválida ({type(exc).__name__}; "
                     f"finishReason={finish_reason}; tokens_de_saida={output_tokens}): "
@@ -991,6 +1001,8 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 )
                 break
 
+        saw_format_failure = saw_format_failure or model_format_failure
+        saw_non_format_failure = saw_non_format_failure or model_non_format_failure
         failures.append(f"{model}: {model_error or 'falha não especificada'}")
         if model != GEMINI_MODELS[-1]:
             print(
@@ -998,15 +1010,20 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 "autorizado na configuração."
             )
 
-    raise RuntimeError(
+    message = (
         "Nenhum dos modelos Gemini configurados conseguiu processar a solicitação. "
         + " | ".join(failures)
     )
+    # Só divide o conteúdo quando o problema foi efetivamente de formato/truncamento.
+    # HTTP 429/503, indisponibilidade e erros de rede não são resolvidos com lotes menores.
+    if saw_format_failure and not saw_non_format_failure:
+        raise GeminiResponseFormatError(message)
+    raise RuntimeError(message)
 
 
 def split_text_for_retry(text: str) -> tuple[str, str] | None:
     """Divide um trecho em um limite legível, preservando todos os caracteres."""
-    if len(text) < 5000:
+    if len(text) < 2500:
         return None
 
     midpoint = len(text) // 2
@@ -1059,10 +1076,9 @@ TEXTO:
 {chunk['text']}"""
     try:
         result = gemini_json(prompt, 24000)
-    except RuntimeError as exc:
+    except GeminiResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
-        recoverable_json_error = "não devolveu json válido" in str(exc).lower()
-        if recoverable_json_error and split and _retry_depth < 4:
+        if split and _retry_depth < 4:
             print(
                 "Resposta JSON incompleta do Gemini; "
                 f"dividindo o lote (nível {_retry_depth + 1}/4; "
@@ -1250,6 +1266,84 @@ def compact_publication_for_analysis(
             clean_str(publication.get("body_text")),
         )[:2600],
     }
+
+
+
+def classify_user_publication_batch(
+    publications: list[dict[str, Any]],
+    themes_for_prompt: list[dict[str, Any]],
+    _retry_depth: int = 0,
+) -> dict[str, dict[str, Any]]:
+    """Classifica um lote e o divide se o JSON vier incompleto ou inválido."""
+    compact = [
+        compact_publication_for_analysis(publication)
+        for publication in publications
+    ]
+    prompt = f"""Você é um analista documental de um gabinete parlamentar. Classifique cada publicação exclusivamente em relação aos temas particulares deste usuário.
+
+REGRAS OBRIGATÓRIAS:
+- Avalie o conteúdo substantivo, não apenas coincidências de palavras.
+- Considere palavras-chave como pistas; aplique os critérios de inclusão e exclusão.
+- Uma publicação é relevante somente quando houver relação clara com pelo menos um tema ativo.
+- Use os nomes exatos dos temas fornecidos em matched_themes.
+- Não invente relações, fatos, pessoas, valores, municípios ou consequências.
+- Para cada publicação, devolva exatamente uma classificação e preserve o publication_id sem alteração.
+- Para itens irrelevantes, use matched_themes=[], justification="" e summary="".
+- Para itens relevantes, dê uma justificativa específica e um resumo factual de 2 a 4 frases.
+- Não omita nenhuma publicação do lote.
+
+TEMAS PARTICULARES DO USUÁRIO:
+{json.dumps(themes_for_prompt, ensure_ascii=False)}
+
+PUBLICAÇÕES DO LOTE:
+{json.dumps(compact, ensure_ascii=False)}
+
+Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}}]}}."""
+
+    try:
+        parsed = gemini_json(prompt, 6000)
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            items = parsed["items"]
+        else:
+            raise ValueError("O Gemini não retornou uma lista JSON de classificações.")
+
+        valid_ids = {clean_str(publication.get("id")) for publication in publications}
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("O Gemini retornou item de classificação em formato inválido.")
+            publication_id = clean_str(item.get("publication_id"))
+            if not publication_id or publication_id not in valid_ids or publication_id in by_id:
+                raise ValueError("O Gemini retornou identificador ausente, repetido ou estranho ao lote.")
+            by_id[publication_id] = item
+
+        missing = valid_ids - set(by_id)
+        if missing:
+            raise ValueError(
+                f"O Gemini deixou {len(missing)} publicação(ões) sem classificação."
+            )
+        return by_id
+
+    except (GeminiResponseFormatError, ValueError) as exc:
+        if len(publications) > 1 and _retry_depth < 4:
+            midpoint = len(publications) // 2
+            print(
+                "Resposta incompleta na análise personalizada; "
+                f"subdividindo lote de {len(publications)} publicação(ões) "
+                f"(nível {_retry_depth + 1}/4)."
+            )
+            left = classify_user_publication_batch(
+                publications[:midpoint], themes_for_prompt, _retry_depth + 1
+            )
+            right = classify_user_publication_batch(
+                publications[midpoint:], themes_for_prompt, _retry_depth + 1
+            )
+            return {**left, **right}
+        raise RuntimeError(
+            f"Não foi possível classificar integralmente um lote de {len(publications)} publicação(ões): {exc}"
+        ) from exc
 
 
 def user_publication_cache_signature(
@@ -1500,8 +1594,8 @@ def analyze_edition_for_users(
 
             classified_rows: list[dict[str, Any]] = []
 
-            # Aumenta de 10 para 15 publicações por requisição.
-            batch_size = 15
+            # Lotes moderados reduzem o tamanho do prompt; a reserva global limita a velocidade.
+            batch_size = 12
 
             total_batches = (
                 (len(publications) + batch_size - 1) // batch_size
@@ -1550,96 +1644,24 @@ def analyze_edition_for_users(
                 # Só chama o Gemini para publicações que ainda não tenham
                 # sido classificadas com a assinatura individual atual.
                 if publications_to_classify:
-                    compact = [
-                        compact_publication_for_analysis(publication)
-                        for publication in publications_to_classify
-                    ]
-
-                    prompt = f"""Você é um analista documental de um gabinete parlamentar. Classifique cada publicação exclusivamente em relação aos temas particulares deste usuário.
-
-REGRAS OBRIGATÓRIAS:
-- Avalie o conteúdo substantivo, não apenas coincidências de palavras.
-- Considere palavras-chave como pistas; aplique os critérios de inclusão e exclusão.
-- Uma publicação é relevante somente quando houver relação clara com pelo menos um tema ativo.
-- Use os nomes exatos dos temas fornecidos em matched_themes.
-- Não invente relações, fatos, pessoas, valores, municípios ou consequências.
-- Para cada publicação, devolva exatamente uma classificação e preserve o publication_id sem alteração.
-- Para itens irrelevantes, use matched_themes=[], justification="" e summary="".
-- Para itens relevantes, dê uma justificativa específica e um resumo factual de 2 a 4 frases.
-- Não omita nenhuma publicação do lote.
-
-TEMAS PARTICULARES DO USUÁRIO:
-{json.dumps(themes_for_prompt, ensure_ascii=False)}
-
-PUBLICAÇÕES DO LOTE:
-{json.dumps(compact, ensure_ascii=False)}
-
-Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}}]}}."""
-
-                    parsed = gemini_json(prompt, 6000)
-
-                    if isinstance(parsed, list):
-                        items = parsed
-                    elif (
-                        isinstance(parsed, dict)
-                        and isinstance(parsed.get("items"), list)
-                    ):
-                        items = parsed["items"]
-                    else:
-                        raise RuntimeError(
-                            "O Gemini não retornou uma lista JSON de classificações."
-                        )
-
-                    by_id: dict[str, dict[str, Any]] = {}
-
-                    valid_ids = {
-                        clean_str(p.get("id"))
-                        for p in publications_to_classify
-                    }
-
-                    for item in items:
-                        if not isinstance(item, dict):
-                            raise RuntimeError(
-                                "O Gemini retornou item de classificação "
-                                "em formato inválido."
-                            )
-
-                        publication_id = clean_str(item.get("publication_id"))
-
-                        if (
-                            not publication_id
-                            or publication_id not in valid_ids
-                            or publication_id in by_id
-                        ):
-                            raise RuntimeError(
-                                "O Gemini retornou identificador ausente, "
-                                "repetido ou estranho ao lote."
-                            )
-
-                        by_id[publication_id] = item
+                    by_id = classify_user_publication_batch(
+                        publications_to_classify,
+                        themes_for_prompt,
+                    )
 
                     for publication in publications_to_classify:
                         publication_id = clean_str(publication.get("id"))
-                        item = by_id.get(publication_id)
-
-                        if item is None:
-                            raise RuntimeError(
-                                f"O Gemini não classificou a publicação "
-                                f"{publication_id}."
-                            )
-
+                        item = by_id[publication_id]
                         matched = (
                             item.get("matched_themes")
                             if isinstance(item.get("matched_themes"), list)
                             else []
                         )
-
                         matched = list(dict.fromkeys(
                             str(value)
                             for value in matched
                             if str(value) in allowed_names
                         ))
-
                         relevant = bool(item.get("relevant")) and bool(matched)
                         previous = previous_by_publication.get(publication_id) or {}
 
@@ -1649,10 +1671,8 @@ Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant"
                                 if item.get("confidence") is not None
                                 else None
                             )
-
                             if confidence is not None and not 0 <= confidence <= 1:
                                 confidence = max(0.0, min(1.0, confidence))
-
                         except (TypeError, ValueError):
                             confidence = None
 
@@ -1677,8 +1697,7 @@ Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant"
                             "reviewed_at": previous.get("reviewed_at"),
                         })
 
-                    # Checkpoint: grava o lote assim que ele termina.
-                    # Se o processo parar depois, este lote não será repetido.
+                    # Checkpoint: cada lote concluído pode ser reaproveitado em uma retomada.
                     if new_rows:
                         db_post(
                             "user_publication_matches",
