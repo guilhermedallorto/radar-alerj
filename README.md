@@ -13,7 +13,7 @@ Aplicação privada para acompanhar a **Parte II — Poder Legislativo** do Diá
 - Classificação, destaques, resumos e revisões separados por usuário, com proteção por Supabase RLS. As edições extras são pré-analisadas para cada conta que tenha temas cadastrados.
 - Histórico e acompanhamento visual separados para edições regulares e extras.
 - Pesquisa assistida por Gemini no acervo, com referências aos documentos oficiais.
-- Controle global de chamadas ao Gemini no PostgreSQL (intervalo mínimo de 8 segundos), com lotes adaptativos e subdivisão automática quando a resposta é truncada ou incompleta.
+- Controle global de chamadas ao Gemini no PostgreSQL (intervalo mínimo de 12 segundos, cerca de 5 requisições por minuto), com lotes de até 8 atos e 16 mil caracteres estimados, fragmentos de até 8 mil caracteres e subdivisão automática de respostas truncadas/incompletas.
 
 ## Arquitetura
 
@@ -30,6 +30,7 @@ worker/ingest.py
 worker/requirements.txt
 supabase/schema.sql
 supabase/migrations/20261116_personal_themes_and_extra_editions.sql
+supabase/migrations/20261207174509_enforce_global_gemini_12s_rate_limit.sql
 supabase/functions/analyze-user-themes/index.ts
 supabase/functions/ask-radar/index.ts
 index.html
