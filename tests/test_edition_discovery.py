@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, GeminiResponseFormatError, analyze_edition_for_users, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, user_theme_signature
+from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, GeminiResponseFormatError, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -187,7 +187,7 @@ class EditionDiscoveryTests(unittest.TestCase):
             )
 
         self.assertEqual(len(calls), 3)
-        self.assertTrue(all(tokens == 24000 for _, tokens in calls))
+        self.assertTrue(all(tokens == 16000 for _, tokens in calls))
         self.assertEqual(len(result), 2)
         self.assertEqual({item["page_start"] for item in result}, {3})
         self.assertEqual({item["page_end"] for item in result}, {3})
@@ -196,8 +196,33 @@ class EditionDiscoveryTests(unittest.TestCase):
 
 
     def test_global_gemini_pacing_and_initial_chunk_size_are_conservative(self):
-        self.assertEqual(GEMINI_INTERVAL_SECONDS, 8.0)
-        self.assertEqual(CHUNK_LIMIT, 10000)
+        self.assertEqual(GEMINI_INTERVAL_SECONDS, 12.0)
+        self.assertEqual(CHUNK_LIMIT, 8000)
+        self.assertEqual(MAX_USER_BATCH_PUBLICATIONS, 8)
+        self.assertEqual(MAX_PUBLICATION_TEXT_CHARACTERS, 1600)
+
+    def test_pdf_text_blocks_preserve_all_characters_and_obey_limit(self):
+        source = ("\n\nParágrafo de ato oficial com texto integral. " * 600)
+        blocks = split_text_into_blocks(source)
+        self.assertEqual("".join(blocks), source)
+        self.assertTrue(blocks)
+        self.assertTrue(all(0 < len(block) <= CHUNK_LIMIT for block in blocks))
+
+    def test_publication_batches_split_large_editions_by_count_and_characters(self):
+        publications = [
+            {
+                "id": f"pub-{index}",
+                "kind": "Ato",
+                "title": f"Ato administrativo {index}",
+                "body_text": f"Conteúdo do ato {index}. " + ("x" * 2400),
+            }
+            for index in range(25)
+        ]
+        batches = build_publication_batches(publications, [])
+        flattened = [item["id"] for batch in batches for item in batch]
+        self.assertEqual(flattened, [item["id"] for item in publications])
+        self.assertTrue(all(1 <= len(batch) <= MAX_USER_BATCH_PUBLICATIONS for batch in batches))
+        self.assertGreater(len(batches), 1)
 
     def test_http_503_does_not_trigger_recursive_content_splitting(self):
         calls = []
@@ -290,7 +315,7 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(result, {"items": []})
         self.assertEqual(
             calls,
-            ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"] * 3
+            ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"] * 2
             + ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"],
         )
         self.assertTrue(

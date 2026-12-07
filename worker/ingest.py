@@ -34,11 +34,15 @@ SELECT_DATE = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_selecio
 TZ = "America/Sao_Paulo"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 
-# O PostgreSQL impõe um intervalo mínimo global de 8 segundos entre chamadas
-# (aproximadamente 7,5 requisições por minuto), inclusive para outros clientes.
-GEMINI_INTERVAL_SECONDS = 8.0
+# Limitador global do Supabase: no máximo 5 requisições por minuto,
+# somando coletor, análises individuais e perguntas dos usuários.
+GEMINI_INTERVAL_SECONDS = 12.0
 
-CHUNK_LIMIT = 10000
+# Fragmentos menores reduzem o tamanho dos prompts e das respostas estruturadas.
+CHUNK_LIMIT = 8000
+MAX_USER_BATCH_PUBLICATIONS = 8
+MAX_USER_BATCH_CHARACTERS = 16000
+MAX_PUBLICATION_TEXT_CHARACTERS = 1600
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
@@ -725,6 +729,26 @@ def html_pages(html_bytes: bytes) -> list[dict[str, Any]]:
     return [{"page": 1, "text": text}] if text else []
 
 
+def split_text_into_blocks(text: str, max_chars: int = CHUNK_LIMIT) -> list[str]:
+    """Divide texto sem perdas, preferindo limites de parágrafo ou palavra."""
+    if max_chars < 1:
+        raise ValueError("max_chars deve ser maior que zero.")
+    blocks: list[str] = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        if end < len(text):
+            search_start = start + int(max_chars * 0.65)
+            matches = list(re.finditer(r"\n\s*\n|\n|[ \t]", text[search_start:end]))
+            if matches:
+                end = search_start + matches[-1].end()
+        if end <= start:
+            end = min(start + max_chars, len(text))
+        blocks.append(text[start:end])
+        start = end
+    return blocks
+
+
 def make_chunks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     current: list[str] = []
@@ -733,8 +757,8 @@ def make_chunks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     end_page = None
     for page in pages:
         page_text = f"\n\n[PÁGINA {page['page']}]\n{page['text']}"
-        # Divisão especial para páginas excepcionalmente grandes.
-        blocks = [page_text[i:i + CHUNK_LIMIT] for i in range(0, len(page_text), CHUNK_LIMIT)]
+        # Divide páginas grandes em fragmentos menores, preservando o texto integral.
+        blocks = split_text_into_blocks(page_text)
         for block in blocks:
             if current and size + len(block) > CHUNK_LIMIT:
                 chunks.append({"start_page": start_page, "end_page": end_page, "text": "".join(current)})
@@ -860,7 +884,7 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
 
     failures: list[str] = []
     retryable_statuses = {500, 502, 503, 504}
-    max_attempts = 3
+    max_attempts = 2
     code_fence = chr(96) * 3
     saw_format_failure = False
     saw_non_format_failure = False
@@ -912,6 +936,12 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                 model_non_format_failure = True
 
                 if response.status_code == 429:
+                    # Cooldown central para impedir que outras funções continuem
+                    # requisitando enquanto a API sinaliza limite de uso.
+                    try:
+                        reserve_gemini_slot(interval_seconds=60.0)
+                    except Exception as cooldown_error:
+                        print(f"Aviso: não foi possível aplicar intervalo global de 60s após HTTP 429: {cooldown_error}")
                     model_error = f"HTTP 429 (limite de uso): {detail}"
                     break
 
@@ -925,7 +955,7 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                         except (TypeError, ValueError):
                             wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
 
-                        wait_seconds = max(8, min(wait_seconds, 90))
+                        wait_seconds = max(12, min(wait_seconds, 90))
                         print(
                             f"Gemini temporariamente indisponível no modelo {model} "
                             f"(HTTP {response.status_code}); tentativa "
@@ -1075,7 +1105,7 @@ RETORNE SOMENTE JSON no formato {{"items":[{{"page_start":1,"page_end":1,"type":
 TEXTO:
 {chunk['text']}"""
     try:
-        result = gemini_json(prompt, 24000)
+        result = gemini_json(prompt, 16000)
     except GeminiResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
@@ -1264,9 +1294,36 @@ def compact_publication_for_analysis(
             r"\s+",
             " ",
             clean_str(publication.get("body_text")),
-        )[:2600],
+        )[:MAX_PUBLICATION_TEXT_CHARACTERS],
     }
 
+
+def build_publication_batches(
+    publications: list[dict[str, Any]],
+    themes_for_prompt: list[dict[str, Any]],
+    max_items: int = MAX_USER_BATCH_PUBLICATIONS,
+    max_characters: int = MAX_USER_BATCH_CHARACTERS,
+) -> list[list[dict[str, Any]]]:
+    """Divide publicações pelo número de atos e pelo tamanho estimado do prompt."""
+    if max_items < 1 or max_characters < 1:
+        raise ValueError("Os limites dos lotes devem ser positivos.")
+    fixed_characters = 1800 + len(json.dumps(themes_for_prompt, ensure_ascii=False))
+    payload_budget = max(2500, max_characters - fixed_characters)
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_characters = 0
+    for publication in publications:
+        compact = compact_publication_for_analysis(publication)
+        item_characters = len(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
+        if current and (len(current) >= max_items or current_characters + item_characters > payload_budget):
+            batches.append(current)
+            current = []
+            current_characters = 0
+        current.append(publication)
+        current_characters += item_characters
+    if current:
+        batches.append(current)
+    return batches
 
 
 def classify_user_publication_batch(
@@ -1594,15 +1651,12 @@ def analyze_edition_for_users(
 
             classified_rows: list[dict[str, Any]] = []
 
-            # Lotes moderados reduzem o tamanho do prompt; a reserva global limita a velocidade.
-            batch_size = 12
+            # Cada lote respeita quantidade máxima e tamanho estimado do prompt,
+            # incluindo os temas cadastrados pelo usuário.
+            publication_batches = build_publication_batches(publications, themes_for_prompt)
+            total_batches = len(publication_batches)
 
-            total_batches = (
-                (len(publications) + batch_size - 1) // batch_size
-            )
-
-            for offset in range(0, len(publications), batch_size):
-                batch = publications[offset:offset + batch_size]
+            for batch_number, batch in enumerate(publication_batches, start=1):
 
                 cached_rows: list[dict[str, Any]] = []
                 publications_to_classify: list[dict[str, Any]] = []
@@ -1707,8 +1761,6 @@ def analyze_edition_for_users(
 
                 classified_rows.extend(cached_rows)
                 classified_rows.extend(new_rows)
-
-                batch_number = offset // batch_size + 1
 
                 print(
                     f"Análise personalizada do usuário {user_id[:8]}…: "
