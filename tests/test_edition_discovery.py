@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import GEMINI_MODELS, analyze_edition_for_users, classify_chunk, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, user_theme_signature
+from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, GeminiResponseFormatError, analyze_edition_for_users, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -166,8 +166,8 @@ class EditionDiscoveryTests(unittest.TestCase):
         def fake_gemini(prompt, max_output_tokens=8000):
             calls.append((len(prompt), max_output_tokens))
             if len(prompt) > 10000:
-                raise RuntimeError(
-                    "O Gemini não devolveu JSON válido "
+                raise GeminiResponseFormatError(
+                    "O Gemini retornou resposta JSON truncada "
                     "(finishReason=MAX_TOKENS; tokens_de_saida=24000): {"
                 )
             return {
@@ -192,6 +192,57 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual({item["page_start"] for item in result}, {3})
         self.assertEqual({item["page_end"] for item in result}, {3})
         self.assertTrue(all(item["relevant"] is False for item in result))
+
+
+
+    def test_global_gemini_pacing_and_initial_chunk_size_are_conservative(self):
+        self.assertEqual(GEMINI_INTERVAL_SECONDS, 8.0)
+        self.assertEqual(CHUNK_LIMIT, 10000)
+
+    def test_http_503_does_not_trigger_recursive_content_splitting(self):
+        calls = []
+        def unavailable(prompt, *args, **kwargs):
+            calls.append(prompt)
+            raise RuntimeError("Nenhum modelo disponível: HTTP 503 (alta demanda).")
+
+        with patch("worker.ingest.gemini_json", side_effect=unavailable):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                classify_chunk(
+                    {"start_page": 1, "end_page": 1, "text": "Texto de um ato oficial."},
+                    "2026-12-07",
+                )
+        self.assertEqual(len(calls), 1)
+
+    def test_user_classification_splits_batch_when_model_omits_publication(self):
+        calls = []
+        publications = [
+            {"id": "pub-1", "kind": "Ato", "title": "Ato 1", "body_text": "Texto 1"},
+            {"id": "pub-2", "kind": "Ato", "title": "Ato 2", "body_text": "Texto 2"},
+        ]
+
+        def fake_gemini(prompt, *args, **kwargs):
+            calls.append(prompt)
+            item = lambda pub_id: {
+                "publication_id": pub_id,
+                "relevant": False,
+                "matched_themes": [],
+                "confidence": 0,
+                "justification": "",
+                "summary": "",
+            }
+            if '"publication_id": "pub-1"' in prompt and '"publication_id": "pub-2"' in prompt:
+                return {"items": [item("pub-1")]}
+            if '"publication_id": "pub-1"' in prompt:
+                return {"items": [item("pub-1")]}
+            if '"publication_id": "pub-2"' in prompt:
+                return {"items": [item("pub-2")]}
+            self.fail("A chamada não continha os identificadores esperados.")
+
+        with patch("worker.ingest.gemini_json", side_effect=fake_gemini):
+            classified = classify_user_publication_batch(publications, [])
+
+        self.assertEqual(set(classified), {"pub-1", "pub-2"})
+        self.assertEqual(len(calls), 3)
 
 
     def test_gemini_falls_back_only_to_the_configured_secondary_model(self):
