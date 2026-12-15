@@ -10,6 +10,23 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
+async function reserveGeminiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
+  const { data, error } = await supabase.rpc("reserve_gemini_slot", {
+    p_interval_seconds: intervalSeconds,
+  });
+  if (error) throw new Error("Não foi possível reservar o intervalo global da API Gemini: " + error.message);
+  const reservation = Array.isArray(data) ? data[0] : data;
+  const reservedAt = Date.parse(String(reservation ?? ""));
+  if (!Number.isFinite(reservedAt)) {
+    throw new Error("O Supabase não retornou um horário válido para a reserva da API Gemini.");
+  }
+  const waitMs = reservedAt - Date.now();
+  if (waitMs > 0) {
+    console.log("Horário global reservado; aguardando " + (waitMs / 1000).toFixed(1) + "s fora do RPC.");
+    await sleep(waitMs);
+  }
+}
+
 async function callGemini(
   supabase: any,
   apiKey: string,
@@ -21,13 +38,7 @@ async function callGemini(
   for (const model of GEMINI_MODELS) {
     let modelError = "";
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const { error: gateError } = await supabase.rpc(
-        "reserve_gemini_slot",
-        { p_interval_seconds: 12.0 },
-      );
-      if (gateError) {
-        throw new Error("Não foi possível reservar o intervalo da API Gemini: " + gateError.message);
-      }
+      await reserveGeminiSlot(supabase, 12.0);
 
       let response: Response;
       try {
@@ -45,7 +56,7 @@ async function callGemini(
         );
       } catch (error) {
         modelError = "falha de rede: " + String(error);
-        if (attempt < 3) {
+        if (attempt < 2) {
           await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
           continue;
         }
@@ -56,15 +67,19 @@ async function callGemini(
         const detail = (await response.text()).slice(0, 700);
         if (response.status === 429) {
           modelError = "HTTP 429 (limite de uso): " + detail;
-          const { error: cooldownError } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: 60.0 });
-          if (cooldownError) console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError.message);
+          try { await reserveGeminiSlot(supabase, 60.0); }
+          catch (cooldownError) { console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError); }
+          break;
+        }
+        if (response.status === 503) {
+          modelError = "HTTP 503 (modelo temporariamente indisponível): " + detail;
           break;
         }
         if (!retryableStatuses.has(response.status)) {
           throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
         }
         modelError = "HTTP " + response.status + ": " + detail;
-        if (attempt < 3) {
+        if (attempt < 2) {
           const retryAfter = Number(response.headers.get("Retry-After"));
           const delay = Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(retryAfter * 1000, 30000)

@@ -28,8 +28,20 @@ async function sha256(value: string): Promise<string> {
 }
 
 async function reserveGeminiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
-  const { error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
+  const { data, error } = await supabase.rpc("reserve_gemini_slot", {
+    p_interval_seconds: intervalSeconds,
+  });
   if (error) throw new Error("Não foi possível reservar o intervalo global da API Gemini: " + error.message);
+  const reservation = Array.isArray(data) ? data[0] : data;
+  const reservedAt = Date.parse(String(reservation ?? ""));
+  if (!Number.isFinite(reservedAt)) {
+    throw new Error("O Supabase não retornou um horário válido para a reserva da API Gemini.");
+  }
+  const waitMs = reservedAt - Date.now();
+  if (waitMs > 0) {
+    console.log("Horário global reservado; aguardando " + (waitMs / 1000).toFixed(1) + "s fora do RPC.");
+    await sleep(waitMs);
+  }
 }
 
 async function callGemini(supabase: any, prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
@@ -59,7 +71,7 @@ async function callGemini(supabase: any, prompt: string, maxOutputTokens = 6000,
         );
       } catch (error) {
         modelError = "falha de rede: " + String(error);
-        if (attempt < 3) {
+        if (attempt < 2) {
           await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
           continue;
         }
@@ -74,11 +86,15 @@ async function callGemini(supabase: any, prompt: string, maxOutputTokens = 6000,
           catch (cooldownError) { console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError); }
           break;
         }
+        if (response.status === 503) {
+          modelError = "HTTP 503 (modelo temporariamente indisponível): " + detail;
+          break;
+        }
         if (!retryableStatuses.has(response.status)) {
           throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
         }
         modelError = "HTTP " + response.status + ": " + detail;
-        if (attempt < 3) {
+        if (attempt < 2) {
           const retryAfter = Number(response.headers.get("Retry-After"));
           const delay = Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(retryAfter * 1000, 30000)
