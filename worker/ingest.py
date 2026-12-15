@@ -843,29 +843,63 @@ def log_run(
         db_post("ingestion_runs", {"status": status, **payload})
 
 
+def gemini_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> float:
+    """Calcula a espera local até o horário UTC reservado atomicamente no Supabase."""
+    if isinstance(reserved_at, (list, tuple)):
+        reserved_at = reserved_at[0] if reserved_at else None
+    if isinstance(reserved_at, datetime):
+        slot_time = reserved_at
+    else:
+        try:
+            slot_time = datetime.fromisoformat(str(reserved_at).replace("Z", "+00:00"))
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"O Supabase retornou um horário de reserva inválido: {reserved_at!r}"
+            ) from exc
+    if slot_time.tzinfo is None:
+        slot_time = slot_time.replace(tzinfo=timezone.utc)
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    return max(
+        0.0,
+        (slot_time.astimezone(timezone.utc) - current_time.astimezone(timezone.utc)).total_seconds(),
+    )
+
+
 def reserve_gemini_slot(
     interval_seconds: float = GEMINI_INTERVAL_SECONDS
 ) -> None:
     """
-    Reserva um intervalo global entre chamadas ao Gemini.
-
-    O controle fica no PostgreSQL, e não apenas na memória deste processo.
-    Assim, execuções diferentes do GitHub Actions respeitam o mesmo intervalo.
+    Reserva globalmente um horário no PostgreSQL e aguarda localmente.
+    O RPC atualiza a próxima vaga e retorna imediatamente; a espera ocorre
+    neste processo, nunca dentro de uma transação/PostgREST.
     """
     endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_gemini_slot"
-
     response = requests.post(
         endpoint,
         headers=supabase_headers(),
         json={"p_interval_seconds": interval_seconds},
-        timeout=(10, 90),
+        timeout=(10, 30),
     )
-
     if not response.ok:
         raise RuntimeError(
             "Não foi possível reservar um intervalo para a API Gemini "
             f"no Supabase ({response.status_code}): {response.text[:1000]}"
         )
+    try:
+        reserved_at = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            "O Supabase não retornou o horário reservado para a API Gemini."
+        ) from exc
+    wait_seconds = gemini_slot_wait_seconds(reserved_at)
+    if wait_seconds > 0:
+        print(
+            f"Horário global reservado; aguardando {wait_seconds:.1f}s "
+            "fora da transação do Supabase."
+        )
+        time.sleep(wait_seconds)
 
 
 class GeminiResponseFormatError(RuntimeError):
@@ -943,6 +977,12 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
                     except Exception as cooldown_error:
                         print(f"Aviso: não foi possível aplicar intervalo global de 60s após HTTP 429: {cooldown_error}")
                     model_error = f"HTTP 429 (limite de uso): {detail}"
+                    break
+
+                if response.status_code == 503:
+                    # Alta demanda não é resolvida repetindo a mesma chamada;
+                    # tenta apenas o modelo secundário autorizado.
+                    model_error = f"HTTP 503 (modelo temporariamente indisponível): {detail}"
                     break
 
                 if response.status_code in retryable_statuses:

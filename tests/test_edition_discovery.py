@@ -1,6 +1,6 @@
 import os
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, GeminiResponseFormatError, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
+from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, GeminiResponseFormatError, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -200,6 +200,21 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(CHUNK_LIMIT, 8000)
         self.assertEqual(MAX_USER_BATCH_PUBLICATIONS, 8)
         self.assertEqual(MAX_PUBLICATION_TEXT_CHARACTERS, 1600)
+
+    def test_gemini_slot_is_waited_for_outside_the_database_using_returned_timestamp(self):
+        now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertAlmostEqual(
+            gemini_slot_wait_seconds("2026-12-15T12:00:12+00:00", now),
+            12.0,
+        )
+        self.assertEqual(
+            gemini_slot_wait_seconds("2026-12-15T11:59:59Z", now),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            gemini_slot_wait_seconds(["2026-12-15T12:00:05Z"], now),
+            5.0,
+        )
 
     def test_pdf_text_blocks_preserve_all_characters_and_obey_limit(self):
         source = ("\n\nParágrafo de ato oficial com texto integral. " * 600)
