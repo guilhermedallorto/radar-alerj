@@ -27,111 +27,130 @@ async function sha256(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function reserveGeminiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
-  const { data, error } = await supabase.rpc("reserve_gemini_slot", {
-    p_interval_seconds: intervalSeconds,
-  });
-  if (error) throw new Error("Não foi possível reservar o intervalo global da API Gemini: " + error.message);
+async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
+  const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
+  if (error) throw new Error("Não foi possível reservar o intervalo global da IA: " + error.message);
   const reservation = Array.isArray(data) ? data[0] : data;
-  const reservedAt = Date.parse(String(reservation ?? ""));
-  if (!Number.isFinite(reservedAt)) {
-    throw new Error("O Supabase não retornou um horário válido para a reserva da API Gemini.");
-  }
+  const reservedAt = Date.parse(String(reservation || ""));
+  if (!Number.isFinite(reservedAt)) throw new Error("Horário inválido retornado pelo Supabase.");
   const waitMs = reservedAt - Date.now();
-  if (waitMs > 0) {
-    console.log("Horário global reservado; aguardando " + (waitMs / 1000).toFixed(1) + "s fora do RPC.");
-    await sleep(waitMs);
-  }
+  if (waitMs > 0) await sleep(waitMs);
 }
 
-async function callGemini(supabase: any, prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
-  const apiKey = Deno.env.get("GEMINI_API_KEY");
-  if (!apiKey) throw new Error("A chave GEMINI_API_KEY não está configurada nas Edge Functions do Supabase.");
-  const generationConfig: Record<string, unknown> = { maxOutputTokens };
-  if (jsonMode) generationConfig.responseMimeType = "application/json";
-  const retryableStatuses = new Set([500, 502, 503, 504]);
+function cleanModelJson(text: string): string {
+  return text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+}
 
-  for (const model of GEMINI_MODELS) {
-    let modelError = "";
+function validateModelJson(text: string): void {
+  const parsed = JSON.parse(cleanModelJson(text));
+  if (Array.isArray(parsed)) return;
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).items)) return;
+  throw new Error("O provedor não retornou a lista JSON esperada.");
+}
+
+async function callAI(supabase: any, prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
+  const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID");
+  const cloudflareToken = Deno.env.get("CLOUDFLARE_API_TOKEN");
+  const cloudflareModel = Deno.env.get("CLOUDFLARE_AI_MODEL") || "@cf/google/gemma-4-26b-a4b-it";
+  const geminiKey = Deno.env.get("GEMINI_API_KEY");
+  if (Boolean(accountId) !== Boolean(cloudflareToken)) throw new Error("Configure juntos CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.");
+  if (!cloudflareToken && !geminiKey) throw new Error("Nenhum provedor de IA está configurado.");
+  const failures: string[] = [];
+  if (accountId && cloudflareToken) {
+    let detail = "falha não especificada";
     for (let attempt = 1; attempt <= 2; attempt++) {
-      await reserveGeminiSlot(supabase, 12.0);
+      await reserveAiSlot(supabase, 12.0);
       let response: Response;
       try {
-        response = await fetch(
-          "https://generativelanguage.googleapis.com/v1beta/models/" +
-            encodeURIComponent(model) + ":generateContent",
-          {
-            method: "POST",
-            headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ role: "user", parts: [{ text: prompt }] }],
-              generationConfig,
-            }),
-          },
-        );
+        response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + encodeURIComponent(accountId) + "/ai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + cloudflareToken, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: cloudflareModel,
+            messages: [{ role: "user", content: prompt }],
+            max_completion_tokens: maxOutputTokens,
+            temperature: 0.1,
+            chat_template_kwargs: { enable_thinking: false },
+          }),
+        });
       } catch (error) {
-        modelError = "falha de rede: " + String(error);
-        if (attempt < 2) {
-          await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
-          continue;
-        }
+        detail = "falha de rede: " + String(error);
+        if (attempt < 2) { await sleep(12000); continue; }
         break;
       }
-
       if (!response.ok) {
-        const detail = (await response.text()).slice(0, 600);
+        const message = (await response.text()).slice(0, 700);
+        detail = "HTTP " + response.status + ": " + message;
         if (response.status === 429) {
-          modelError = "HTTP 429 (limite de uso): " + detail;
-          try { await reserveGeminiSlot(supabase, 60.0); }
-          catch (cooldownError) { console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError); }
+          try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
           break;
         }
-        if (response.status === 503) {
-          modelError = "HTTP 503 (modelo temporariamente indisponível): " + detail;
-          break;
-        }
-        if (!retryableStatuses.has(response.status)) {
-          throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
-        }
-        modelError = "HTTP " + response.status + ": " + detail;
-        if (attempt < 2) {
-          const retryAfter = Number(response.headers.get("Retry-After"));
-          const delay = Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 30000)
-            : Math.min(12000 * (2 ** (attempt - 1)), 30000);
-          await sleep(delay);
-          continue;
-        }
+        if (response.status === 503) break;
+        if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
         break;
       }
-
       try {
         const payload = await response.json();
-        const content = (payload.candidates || [])
-          .flatMap((candidate: any) => candidate.content?.parts || [])
-          .filter((part: any) => typeof part.text === "string" && !part.thought)
-          .map((part: any) => part.text)
-          .join("\n")
-          .trim();
-        if (!content) {
-          modelError = "resposta sem texto utilizável";
+        const choices = payload.choices || [];
+        const firstChoice = choices.length ? choices[0] : {};
+        const message = firstChoice.message || {};
+        const content = message.content;
+        if (typeof content !== "string" || !content.trim()) throw new Error("resposta vazia");
+        if (jsonMode) validateModelJson(content);
+        console.log("Cloudflare Workers AI respondeu com " + cloudflareModel + ".");
+        return content.trim();
+      } catch (error) { detail = "resposta inválida: " + String(error); break; }
+    }
+    failures.push("Cloudflare " + cloudflareModel + ": " + detail);
+    console.warn("Workers AI falhou; acionando Gemini como contingência. " + detail);
+  }
+  if (geminiKey) {
+    for (const model of GEMINI_MODELS) {
+      let detail = "falha não especificada";
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await reserveAiSlot(supabase, 12.0);
+        let response: Response;
+        try {
+          const generationConfig: Record<string, unknown> = { maxOutputTokens };
+          if (jsonMode) generationConfig.responseMimeType = "application/json";
+          response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent", {
+            method: "POST",
+            headers: { "x-goog-api-key": geminiKey, "Content-Type": "application/json" },
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig }),
+          });
+        } catch (error) {
+          detail = "falha de rede: " + String(error);
+          if (attempt < 2) { await sleep(12000); continue; }
           break;
         }
-        console.log("Gemini respondeu com o modelo " + model + ".");
-        return content;
-      } catch (error) {
-        modelError = "resposta inválida: " + String(error);
-        break;
+        if (!response.ok) {
+          const message = (await response.text()).slice(0, 700);
+          detail = "HTTP " + response.status + ": " + message;
+          if (response.status === 429) {
+            try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
+            break;
+          }
+          if (response.status === 503) break;
+          if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
+          break;
+        }
+        try {
+          const payload = await response.json();
+          const candidates = payload.candidates || [];
+          const candidate = candidates.length ? candidates[0] : {};
+          const parts = candidate.content && candidate.content.parts ? candidate.content.parts : [];
+          const content = parts.filter((part: any) => typeof part.text === "string" && !part.thought).map((part: any) => part.text).join("\n").trim();
+          if (!content) throw new Error("resposta vazia");
+          if (jsonMode) validateModelJson(content);
+          console.log("Gemini respondeu com o modelo " + model + ".");
+          return content;
+        } catch (error) { detail = "resposta inválida: " + String(error); break; }
       }
+      failures.push("Gemini " + model + ": " + detail);
+      console.warn("Gemini " + model + " falhou: " + detail);
     }
-
-    console.warn(
-      "Modelo Gemini " + model + " falhou (" + modelError +
-      "). " + (model === GEMINI_MODELS[0] ? "Acionando apenas o modelo secundário autorizado." : ""),
-    );
   }
-
-  throw new Error("Os dois modelos Gemini configurados falharam.");
+  throw new Error("Todos os provedores/modelos de IA configurados falharam. " + failures.join(" | "));
 }
 
 function parseJsonResponse(text: string): any {
@@ -139,7 +158,7 @@ function parseJsonResponse(text: string): any {
   const parsed = JSON.parse(cleaned);
   if (Array.isArray(parsed)) return parsed;
   if (parsed && typeof parsed === "object" && Array.isArray(parsed.items)) return parsed.items;
-  throw new Error("O Gemini não retornou uma lista JSON de classificações.");
+  throw new Error("O provedor não retornou uma lista JSON de classificações.");
 }
 
 const MAX_BATCH_PUBLICATIONS = 8;
@@ -377,13 +396,13 @@ ${JSON.stringify(compact)}
 
 Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}]}.`;
 
-      const raw = await callGemini(supabase, prompt, 6000, true);
+      const raw = await callAI(supabase, prompt, 6000, true);
       const items = parseJsonResponse(raw);
       const batchMap = new Map<string, any>();
       for (const item of items) {
         const id = String(item.publication_id || "");
         if (!id || !batch.some((p: any) => p.id === id) || batchMap.has(id)) {
-          throw new Error("O Gemini retornou um identificador ausente, repetido ou estranho ao lote atual.");
+          throw new Error("O provedor retornou um identificador ausente, repetido ou estranho ao lote atual.");
         }
         batchMap.set(id, item);
       }
@@ -440,7 +459,7 @@ Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":t
       });
       const summaryPrompt = `Elabore uma síntese personalizada da edição ${edition.edition_date} (${edition.edition_type === "extra" ? "EDIÇÃO EXTRA" : "edição regular"}) do Diário Oficial, Parte II — Poder Legislativo, para este usuário, considerando exclusivamente os temas e correspondências abaixo. Indique os assuntos que mais aparecem, sem inventar fatos. Escreva um único parágrafo institucional de 90 a 150 palavras.\n\nTEMAS DO USUÁRIO: ${JSON.stringify(themesForPrompt.map((t: any) => t.name))}\n\nDESTAQUES: ${JSON.stringify(topHighlights)}`;
       try {
-        summary = cleanText(await callGemini(supabase, summaryPrompt, 1100, false), 2600);
+        summary = cleanText(await callAI(supabase, summaryPrompt, 1100, false), 2600);
       } catch (summaryError) {
         console.warn("A classificação terminou, mas a síntese personalizada não foi gerada:", summaryError);
       }
