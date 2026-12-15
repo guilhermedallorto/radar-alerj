@@ -39,6 +39,8 @@ CLOUDFLARE_MODEL = (os.getenv("CLOUDFLARE_AI_MODEL") or CLOUDFLARE_DEFAULT_MODEL
 # Limitador global do Supabase: no máximo 5 chamadas de IA por minuto,
 # somando coletor, análises individuais e perguntas dos usuários.
 AI_INTERVAL_SECONDS = 12.0
+# Alias histórico mantido para compatibilidade com testes e integrações existentes.
+GEMINI_INTERVAL_SECONDS = AI_INTERVAL_SECONDS
 
 # Fragmentos menores reduzem o tamanho dos prompts e das respostas estruturadas.
 CHUNK_LIMIT = 8000
@@ -873,6 +875,9 @@ def ai_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> float
     )
 
 
+# Compatibilidade com o nome anterior do limitador compartilhado.
+gemini_slot_wait_seconds = ai_slot_wait_seconds
+
 def reserve_ai_slot(
     interval_seconds: float = AI_INTERVAL_SECONDS
 ) -> None:
@@ -908,8 +913,16 @@ def reserve_ai_slot(
         time.sleep(wait_seconds)
 
 
+def reserve_gemini_slot(interval_seconds: float = AI_INTERVAL_SECONDS) -> None:
+    """Alias compatível: a reserva agora controla todos os provedores de IA."""
+    reserve_ai_slot(interval_seconds=interval_seconds)
+
+
 class AIResponseFormatError(RuntimeError):
     """Resposta do modelo vazia, truncada ou incompatível com o JSON solicitado."""
+
+
+GeminiResponseFormatError = AIResponseFormatError
 
 
 def _parse_ai_json_output(output: str) -> dict[str, Any] | list[Any]:
@@ -959,7 +972,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
         model_non_format_failure = False
 
         for attempt in range(1, max_attempts + 1):
-            reserve_ai_slot(interval_seconds=AI_INTERVAL_SECONDS)
+            reserve_gemini_slot(interval_seconds=AI_INTERVAL_SECONDS)
             try:
                 response = requests.post(
                     endpoint,
@@ -991,7 +1004,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                 model_non_format_failure = True
                 if response.status_code == 429:
                     try:
-                        reserve_ai_slot(interval_seconds=60.0)
+                        reserve_gemini_slot(interval_seconds=60.0)
                     except Exception as cooldown_error:
                         print(f"Aviso: não foi possível aplicar cooldown após HTTP 429: {cooldown_error}")
                     model_error = f"HTTP 429 (limite/quota Workers AI): {detail}"
@@ -1067,7 +1080,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
             model_non_format_failure = False
 
             for attempt in range(1, max_attempts + 1):
-                reserve_ai_slot(interval_seconds=AI_INTERVAL_SECONDS)
+                reserve_gemini_slot(interval_seconds=AI_INTERVAL_SECONDS)
                 try:
                     response = requests.post(
                         endpoint,
@@ -1101,7 +1114,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                     model_non_format_failure = True
                     if response.status_code == 429:
                         try:
-                            reserve_ai_slot(interval_seconds=60.0)
+                            reserve_gemini_slot(interval_seconds=60.0)
                         except Exception as cooldown_error:
                             print(f"Aviso: não foi possível aplicar cooldown global após HTTP 429: {cooldown_error}")
                         model_error = f"HTTP 429 (limite de uso): {detail}"
@@ -1174,6 +1187,11 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
         raise AIResponseFormatError(message)
     raise RuntimeError(message)
 
+def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
+    """Alias histórico; usa Cloudflare primeiro e Gemini como contingência."""
+    return ai_json(prompt, max_output_tokens)
+
+
 def split_text_for_retry(text: str) -> tuple[str, str] | None:
     """Divide um trecho em um limite legível, preservando todos os caracteres."""
     if len(text) < 2500:
@@ -1228,7 +1246,7 @@ RETORNE SOMENTE JSON no formato {{"items":[{{"page_start":1,"page_end":1,"type":
 TEXTO:
 {chunk['text']}"""
     try:
-        result = ai_json(prompt, 16000)
+        result = gemini_json(prompt, 16000)
     except AIResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
@@ -1308,7 +1326,7 @@ Use somente as publicações listadas. Descreva os principais assuntos e tipos d
 
 PUBLICAÇÕES:
 {json.dumps(summaries, ensure_ascii=False)}"""
-    result = ai_json(prompt, 1200)
+    result = gemini_json(prompt, 1200)
     if isinstance(result, dict) and clean_str(result.get("summary")):
         return clean_str(result.get("summary"))
     return (
@@ -1481,7 +1499,7 @@ PUBLICAÇÕES DO LOTE:
 Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}}]}}."""
 
     try:
-        parsed = ai_json(prompt, 6000)
+        parsed = gemini_json(prompt, 6000)
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
@@ -1927,7 +1945,7 @@ TEMAS DO USUÁRIO: {json.dumps([t['name'] for t in themes_for_prompt], ensure_as
 DESTAQUES: {json.dumps(highlights, ensure_ascii=False)}"""
 
                 try:
-                    summary_parsed = ai_json(summary_prompt, 1200)
+                    summary_parsed = gemini_json(summary_prompt, 1200)
 
                     if isinstance(summary_parsed, dict):
                         summary = clean_str(
