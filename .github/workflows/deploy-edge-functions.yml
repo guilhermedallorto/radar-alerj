@@ -1,0 +1,48 @@
+name: Radar ALERJ — deploy das Edge Functions
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/functions/**'
+      - 'supabase/config.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-edge-functions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_PROJECT_ID: ${{ vars.SUPABASE_PROJECT_ID }}
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@de0fac2ae0c42d6cde5d9f3e7b6ec3e5c9a6e5e1 # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Instalar Supabase CLI
+        uses: supabase/setup-cli@3c2f5e2ae34c34e428e8e206e2c4d21fa2d20fbf # v2.1.1
+        with:
+          version: latest
+
+      - name: Validar credenciais de implantação
+        shell: bash
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::error::Configure o secret SUPABASE_ACCESS_TOKEN no GitHub."
+            exit 1
+          fi
+          if [ -z "$SUPABASE_PROJECT_ID" ]; then
+            echo "::error::Configure a variável SUPABASE_PROJECT_ID no GitHub."
+            exit 1
+          fi
+
+      - name: Implantar analyze-user-themes
+        run: supabase functions deploy analyze-user-themes --project-ref "$SUPABASE_PROJECT_ID" --yes
+
+      - name: Implantar ask-radar
+        run: supabase functions deploy ask-radar --project-ref "$SUPABASE_PROJECT_ID" --yes
