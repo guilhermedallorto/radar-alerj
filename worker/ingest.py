@@ -53,8 +53,8 @@ SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_R
 if not SUPABASE_KEY:
     raise RuntimeError("Defina o secret SUPABASE_SECRET_KEY (preferencial) ou SUPABASE_SERVICE_ROLE_KEY (legado).")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
-CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
-CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN")
+CLOUDFLARE_ACCOUNT_ID = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip() or None
+CLOUDFLARE_API_TOKEN = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip() or None
 if bool(CLOUDFLARE_ACCOUNT_ID) != bool(CLOUDFLARE_API_TOKEN):
     raise RuntimeError("Configure juntos os secrets CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.")
 if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) and not GEMINI_KEY:

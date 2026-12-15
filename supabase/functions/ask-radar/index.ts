@@ -21,9 +21,9 @@ async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<voi
 }
 
 async function callAI(supabase: any, prompt: string, maxOutputTokens = 2200): Promise<string> {
-  const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID");
-  const cloudflareToken = Deno.env.get("CLOUDFLARE_API_TOKEN");
-  const cloudflareModel = Deno.env.get("CLOUDFLARE_AI_MODEL") || "@cf/google/gemma-4-26b-a4b-it";
+  const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID")?.trim();
+  const cloudflareToken = Deno.env.get("CLOUDFLARE_API_TOKEN")?.trim();
+  const cloudflareModel = (Deno.env.get("CLOUDFLARE_AI_MODEL") || "@cf/google/gemma-4-26b-a4b-it").trim();
   const geminiKey = Deno.env.get("GEMINI_API_KEY");
   if (Boolean(accountId) !== Boolean(cloudflareToken)) throw new Error("Configure juntos CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.");
   if (!cloudflareToken && !geminiKey) throw new Error("Nenhum provedor de IA está configurado.");
