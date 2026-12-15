@@ -330,8 +330,10 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(result, {"items": []})
         self.assertEqual(
             calls,
-            ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"] * 2
-            + ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"],
+            [
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+            ],
         )
         self.assertTrue(
             all(
