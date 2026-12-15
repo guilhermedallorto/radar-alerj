@@ -1,0 +1,64 @@
+name: Radar ALERJ — primeira coleta Cloudflare
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cloudflare-first-collection.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radar-alerj-cloudflare-first-collection
+  cancel-in-progress: false
+
+jobs:
+  collect-today:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v7
+
+      - name: Preparar Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: worker/requirements.txt
+
+      - name: Instalar dependências do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-por
+
+      - name: Instalar dependências Python
+        run: pip install -r worker/requirements.txt
+
+      - name: Instalar Chromium para o visualizador PDF.js da IOERJ
+        run: python -m playwright install --with-deps chromium
+
+      - name: Verificar provedor configurado sem revelar credenciais
+        env:
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          test -n "$CF_ACCOUNT" || { echo '::error::CLOUDFLARE_ACCOUNT_ID ausente'; exit 1; }
+          test -n "$CF_TOKEN" || { echo '::error::CLOUDFLARE_API_TOKEN ausente'; exit 1; }
+          if [ -n "$GEMINI_KEY" ]; then echo 'Gemini de contingência configurado.'; else echo 'Aviso: Gemini de contingência ausente.'; fi
+          echo 'Credenciais Cloudflare presentes.'
+
+      - name: Consultar IOERJ, processar e atualizar o banco
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_AI_MODEL: ${{ vars.CLOUDFLARE_AI_MODEL }}
+          EDITION_SCAN_MODE: regular
+          EDITION_TARGET_DATE: '2026-12-15'
+        run: python worker/ingest.py
