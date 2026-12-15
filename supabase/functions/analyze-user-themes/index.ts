@@ -27,6 +27,7 @@ async function sha256(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Normaliza whitespace nas credenciais antes de montar URLs e cabeçalhos.
 async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
   const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
   if (error) throw new Error("Não foi possível reservar o intervalo global da IA: " + error.message);
