@@ -943,7 +943,7 @@ def _parse_ai_json_output(output: str) -> dict[str, Any] | list[Any]:
 
 def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
     """
-    Solicita JSON usando Cloudflare Workers AI primeiro e modelo de IA como contingência.
+    Solicita JSON usando Cloudflare Workers AI primeiro e Gemini como contingência.
     O modelo Cloudflare é configurável por CLOUDFLARE_AI_MODEL; o padrão é Gemma 4.
     """
     failures: list[str] = []
@@ -1057,10 +1057,10 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
         print(
             "Cloudflare Workers AI falhou; " +
             ("o erro foi de formato JSON. " if model_format_failure else "acionando contingência. ") +
-            ("modelo de IA será tentado em seguida." if GEMINI_KEY else "Não há chave modelo de IA configurada.")
+            ("Gemini será tentado em seguida." if GEMINI_KEY else "Não há chave GEMINI_API_KEY configurada.")
         )
 
-    # 2. Contingência: modelos modelo de IA já autorizados e mantidos na ordem definida.
+    # 2. Contingência: modelos Gemini autorizados, mantidos na ordem definida.
     if GEMINI_KEY:
         payload = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -1099,7 +1099,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                     if attempt < max_attempts:
                         wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
                         print(
-                            f"modelo de IA sem resposta no modelo {model} "
+                            f"Gemini sem resposta no modelo {model} "
                             f"({type(exc).__name__}); nova tentativa em {wait_seconds}s."
                         )
                         time.sleep(wait_seconds)
@@ -1131,7 +1131,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                                 wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
                             wait_seconds = max(12, min(wait_seconds, 90))
                             print(
-                                f"modelo de IA temporariamente indisponível no modelo {model} "
+                                f"Gemini temporariamente indisponível no modelo {model} "
                                 f"(HTTP {response.status_code}); nova tentativa em {wait_seconds:.0f}s."
                             )
                             time.sleep(wait_seconds)
@@ -1139,7 +1139,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                         model_error = f"HTTP {response.status_code} após {max_attempts} tentativas: {detail}"
                         break
                     raise RuntimeError(
-                        f"modelo de IA API retornou HTTP {response.status_code} no modelo {model}: {detail}"
+                        f"Gemini API retornou HTTP {response.status_code} no modelo {model}: {detail}"
                     )
 
                 try:
@@ -1158,7 +1158,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                         finish_reason = candidate.get("finishReason") or "não informado"
                         raise ValueError(f"resposta sem texto utilizável (finishReason={finish_reason})")
                     parsed = _parse_ai_json_output(output)
-                    print(f"modelo de IA respondeu com o modelo {model}.")
+                    print(f"Gemini respondeu com o modelo {model}.")
                     return parsed
                 except Exception as exc:
                     candidate = candidates[0] if "candidates" in locals() and candidates else {}
