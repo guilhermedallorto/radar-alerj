@@ -33,10 +33,12 @@ LAST_EDITION = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_ultima
 SELECT_DATE = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_seleciona_data.php"
 TZ = "America/Sao_Paulo"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+CLOUDFLARE_DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", CLOUDFLARE_DEFAULT_MODEL).strip()
 
-# Limitador global do Supabase: no máximo 5 requisições por minuto,
+# Limitador global do Supabase: no máximo 5 chamadas de IA por minuto,
 # somando coletor, análises individuais e perguntas dos usuários.
-GEMINI_INTERVAL_SECONDS = 12.0
+AI_INTERVAL_SECONDS = 12.0
 
 # Fragmentos menores reduzem o tamanho dos prompts e das respostas estruturadas.
 CHUNK_LIMIT = 8000
@@ -49,8 +51,12 @@ SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_R
 if not SUPABASE_KEY:
     raise RuntimeError("Defina o secret SUPABASE_SECRET_KEY (preferencial) ou SUPABASE_SERVICE_ROLE_KEY (legado).")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
-if not GEMINI_KEY:
-    raise RuntimeError("Defina o secret GEMINI_API_KEY no GitHub Actions.")
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN")
+if bool(CLOUDFLARE_ACCOUNT_ID) != bool(CLOUDFLARE_API_TOKEN):
+    raise RuntimeError("Configure juntos os secrets CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.")
+if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) and not GEMINI_KEY:
+    raise RuntimeError("Configure Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN) ou GEMINI_API_KEY como contingência.")
 
 session = requests.Session()
 session.headers.update({
@@ -572,7 +578,7 @@ def find_pdf_and_html(part_url: str) -> tuple[str, str, bytes]:
     Não tenta adivinhar arquivos por links genéricos do HTML. Para os links
     mostra_edicao.php, lê o próprio documento carregado no PDF.js. Se o portal
     passar a fornecer um PDF direto, aceita-o somente quando o caminho terminar
-    em .pdf; a validação do conteúdo ocorre logo depois, antes do Gemini.
+    em .pdf; a validação do conteúdo ocorre logo depois, antes do modelo.
     """
     parsed = urlparse(part_url)
     if parsed.path.lower().endswith(".pdf"):
@@ -843,7 +849,7 @@ def log_run(
         db_post("ingestion_runs", {"status": status, **payload})
 
 
-def gemini_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> float:
+def ai_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> float:
     """Calcula a espera local até o horário UTC reservado atomicamente no Supabase."""
     if isinstance(reserved_at, (list, tuple)):
         reserved_at = reserved_at[0] if reserved_at else None
@@ -867,15 +873,15 @@ def gemini_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> f
     )
 
 
-def reserve_gemini_slot(
-    interval_seconds: float = GEMINI_INTERVAL_SECONDS
+def reserve_ai_slot(
+    interval_seconds: float = AI_INTERVAL_SECONDS
 ) -> None:
     """
     Reserva globalmente um horário no PostgreSQL e aguarda localmente.
     O RPC atualiza a próxima vaga e retorna imediatamente; a espera ocorre
     neste processo, nunca dentro de uma transação/PostgREST.
     """
-    endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_gemini_slot"
+    endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_ai_slot"
     response = requests.post(
         endpoint,
         headers=supabase_headers(),
@@ -884,16 +890,16 @@ def reserve_gemini_slot(
     )
     if not response.ok:
         raise RuntimeError(
-            "Não foi possível reservar um intervalo para a API Gemini "
+            "Não foi possível reservar um intervalo para a API de IA "
             f"no Supabase ({response.status_code}): {response.text[:1000]}"
         )
     try:
         reserved_at = response.json()
     except ValueError as exc:
         raise RuntimeError(
-            "O Supabase não retornou o horário reservado para a API Gemini."
+            "O Supabase não retornou o horário reservado para a API de IA."
         ) from exc
-    wait_seconds = gemini_slot_wait_seconds(reserved_at)
+    wait_seconds = ai_slot_wait_seconds(reserved_at)
     if wait_seconds > 0:
         print(
             f"Horário global reservado; aguardando {wait_seconds:.1f}s "
@@ -902,48 +908,67 @@ def reserve_gemini_slot(
         time.sleep(wait_seconds)
 
 
-class GeminiResponseFormatError(RuntimeError):
+class AIResponseFormatError(RuntimeError):
     """Resposta do modelo vazia, truncada ou incompatível com o JSON solicitado."""
 
 
-def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
-    """Solicita JSON usando 3.5 Flash-Lite e, em caso de falha, 3.1 Flash-Lite."""
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "maxOutputTokens": max_output_tokens,
-        },
-    }
-
-    failures: list[str] = []
-    retryable_statuses = {500, 502, 503, 504}
-    max_attempts = 2
+def _parse_ai_json_output(output: str) -> dict[str, Any] | list[Any]:
+    """Remove cercas Markdown e valida a estrutura JSON recebida."""
     code_fence = chr(96) * 3
+    candidate_json = output.strip()
+    if candidate_json.startswith(code_fence):
+        fence_pattern = (
+            "^" + re.escape(code_fence) + r"(?:json)?\s*|\s*"
+            + re.escape(code_fence) + "$"
+        )
+        candidate_json = re.sub(fence_pattern, "", candidate_json, flags=re.I).strip()
+    parsed = json.loads(candidate_json)
+    if not isinstance(parsed, (dict, list)):
+        raise ValueError("A resposta deve ser um objeto ou uma lista JSON.")
+    return parsed
+
+
+def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
+    """
+    Solicita JSON usando Cloudflare Workers AI primeiro e modelo de IA como contingência.
+    O modelo Cloudflare é configurável por CLOUDFLARE_AI_MODEL; o padrão é Gemma 4.
+    """
+    failures: list[str] = []
+    retryable_statuses = {500, 502, 504}
+    max_attempts = 2
     saw_format_failure = False
     saw_non_format_failure = False
 
-    for model in GEMINI_MODELS:
+    # 1. Provedor primário: Cloudflare Workers AI (REST API compatível com Chat Completions).
+    if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
         endpoint = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
+            "https://api.cloudflare.com/client/v4/accounts/"
+            f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
         )
+        payload = {
+            "model": CLOUDFLARE_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_completion_tokens": max_output_tokens,
+            "temperature": 0.1,
+            # Gemma 4 possui modo de raciocínio; desativá-lo reduz custo/latência
+            # em tarefas documentais que exigem extração objetiva.
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
         model_error = None
         model_format_failure = False
         model_non_format_failure = False
 
         for attempt in range(1, max_attempts + 1):
-            reserve_gemini_slot(interval_seconds=GEMINI_INTERVAL_SECONDS)
-
+            reserve_ai_slot(interval_seconds=AI_INTERVAL_SECONDS)
             try:
                 response = requests.post(
                     endpoint,
                     headers={
-                        "x-goog-api-key": GEMINI_KEY,
+                        "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
                         "Content-Type": "application/json",
                     },
                     json=payload,
-                    timeout=(25, 120),
+                    timeout=(25, 150),
                 )
             except (
                 requests.exceptions.Timeout,
@@ -951,145 +976,203 @@ def gemini_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | 
             ) as exc:
                 model_non_format_failure = True
                 if attempt < max_attempts:
-                    wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
+                    wait_seconds = min(30, 10 * (2 ** (attempt - 1)))
                     print(
-                        f"Gemini sem resposta no modelo {model} "
-                        f"({type(exc).__name__}); tentativa {attempt}/{max_attempts}. "
-                        f"Nova tentativa em {wait_seconds}s."
+                        "Cloudflare Workers AI sem resposta "
+                        f"({type(exc).__name__}); nova tentativa em {wait_seconds}s."
                     )
                     time.sleep(wait_seconds)
                     continue
-
-                model_error = (
-                    f"falha de rede/timeout após {max_attempts} tentativas: {exc}"
-                )
+                model_error = f"falha de rede/timeout após {max_attempts} tentativas: {exc}"
                 break
 
             if not response.ok:
                 detail = response.text[:1500]
                 model_non_format_failure = True
-
                 if response.status_code == 429:
-                    # Cooldown central para impedir que outras funções continuem
-                    # requisitando enquanto a API sinaliza limite de uso.
                     try:
-                        reserve_gemini_slot(interval_seconds=60.0)
+                        reserve_ai_slot(interval_seconds=60.0)
                     except Exception as cooldown_error:
-                        print(f"Aviso: não foi possível aplicar intervalo global de 60s após HTTP 429: {cooldown_error}")
-                    model_error = f"HTTP 429 (limite de uso): {detail}"
+                        print(f"Aviso: não foi possível aplicar cooldown após HTTP 429: {cooldown_error}")
+                    model_error = f"HTTP 429 (limite/quota Workers AI): {detail}"
                     break
-
                 if response.status_code == 503:
-                    # Alta demanda não é resolvida repetindo a mesma chamada;
-                    # tenta apenas o modelo secundário autorizado.
-                    model_error = f"HTTP 503 (modelo temporariamente indisponível): {detail}"
+                    model_error = f"HTTP 503 (Workers AI temporariamente indisponível): {detail}"
                     break
-
-                if response.status_code in retryable_statuses:
-                    if attempt < max_attempts:
-                        retry_after = (getattr(response, "headers", {}) or {}).get(
-                            "Retry-After", ""
-                        )
-                        try:
-                            wait_seconds = float(retry_after)
-                        except (TypeError, ValueError):
-                            wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
-
-                        wait_seconds = max(12, min(wait_seconds, 90))
-                        print(
-                            f"Gemini temporariamente indisponível no modelo {model} "
-                            f"(HTTP {response.status_code}); tentativa "
-                            f"{attempt}/{max_attempts}, nova tentativa em "
-                            f"{wait_seconds:.0f}s."
-                        )
-                        time.sleep(wait_seconds)
-                        continue
-
-                    model_error = (
-                        f"HTTP {response.status_code} após {max_attempts} tentativas: "
-                        f"{detail}"
+                if response.status_code in retryable_statuses and attempt < max_attempts:
+                    wait_seconds = min(30, 10 * (2 ** (attempt - 1)))
+                    print(
+                        f"Cloudflare Workers AI HTTP {response.status_code}; "
+                        f"nova tentativa em {wait_seconds}s."
                     )
-                    break
+                    time.sleep(wait_seconds)
+                    continue
+                model_error = f"HTTP {response.status_code}: {detail}"
+                break
 
-                raise RuntimeError(
-                    f"Gemini API retornou HTTP {response.status_code} "
-                    f"no modelo {model}: {detail}"
-                )
-
-            data: dict[str, Any] = {}
-            candidates: list[dict[str, Any]] = []
             try:
                 data = response.json()
-                candidates = data.get("candidates") or []
-                candidate = candidates[0] if candidates else {}
-                parts = candidate.get("content", {}).get("parts", [])
-
-                output = "\n".join(
-                    part.get("text", "")
-                    for part in parts
-                    if isinstance(part, dict)
-                    and isinstance(part.get("text"), str)
-                    and not part.get("thought")
-                ).strip()
-
-                if not output:
-                    finish_reason = candidate.get("finishReason") or "não informado"
-                    raise ValueError(
-                        "resposta sem texto utilizável "
-                        f"(finishReason={finish_reason})"
+                choices = data.get("choices") or []
+                message = (choices[0] if choices else {}).get("message") or {}
+                output = message.get("content")
+                if isinstance(output, list):
+                    output = "\n".join(
+                        str(part.get("text", ""))
+                        for part in output
+                        if isinstance(part, dict) and part.get("type") == "text"
                     )
-
-                candidate_json = output
-                if candidate_json.startswith(code_fence):
-                    fence_pattern = (
-                        "^" + re.escape(code_fence) + r"(?:json)?\s*|\s*"
-                        + re.escape(code_fence) + "$"
-                    )
-                    candidate_json = re.sub(
-                        fence_pattern, "", candidate_json, flags=re.I
-                    ).strip()
-
-                parsed = json.loads(candidate_json)
-                if not isinstance(parsed, (dict, list)):
-                    raise ValueError(
-                        "A resposta JSON deve ser um objeto ou uma lista."
-                    )
-
-                print(f"Gemini respondeu com o modelo {model}.")
+                if not isinstance(output, str) or not output.strip():
+                    raise ValueError("resposta sem conteúdo textual utilizável")
+                parsed = _parse_ai_json_output(output)
+                print(f"Cloudflare Workers AI respondeu com o modelo {CLOUDFLARE_MODEL}.")
                 return parsed
-
             except Exception as exc:
-                candidate = candidates[0] if candidates else {}
-                finish_reason = candidate.get("finishReason") or "não informado"
-                usage = data.get("usageMetadata") if isinstance(data, dict) else {}
-                output_tokens = (usage or {}).get("candidatesTokenCount", "não informado")
                 model_format_failure = True
+                finish_reason = (
+                    (choices[0] if choices else {}).get("finish_reason")
+                    if "choices" in locals() else None
+                )
                 model_error = (
-                    f"resposta inválida ({type(exc).__name__}; "
-                    f"finishReason={finish_reason}; tokens_de_saida={output_tokens}): "
-                    f"{str(exc)[:500]}"
+                    f"resposta JSON inválida (finish_reason={finish_reason or 'não informado'}): "
+                    f"{type(exc).__name__}: {str(exc)[:500]}"
                 )
                 break
 
         saw_format_failure = saw_format_failure or model_format_failure
         saw_non_format_failure = saw_non_format_failure or model_non_format_failure
-        failures.append(f"{model}: {model_error or 'falha não especificada'}")
-        if model != GEMINI_MODELS[-1]:
-            print(
-                f"O modelo {model} falhou. Acionando somente o próximo modelo "
-                "autorizado na configuração."
+        failures.append(f"Cloudflare {CLOUDFLARE_MODEL}: {model_error or 'falha não especificada'}")
+        print(
+            "Cloudflare Workers AI falhou; " +
+            ("o erro foi de formato JSON. " if model_format_failure else "acionando contingência. ") +
+            ("modelo de IA será tentado em seguida." if GEMINI_KEY else "Não há chave modelo de IA configurada.")
+        )
+
+    # 2. Contingência: modelos modelo de IA já autorizados e mantidos na ordem definida.
+    if GEMINI_KEY:
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "maxOutputTokens": max_output_tokens,
+            },
+        }
+
+        for model in GEMINI_MODELS:
+            endpoint = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
             )
+            model_error = None
+            model_format_failure = False
+            model_non_format_failure = False
+
+            for attempt in range(1, max_attempts + 1):
+                reserve_ai_slot(interval_seconds=AI_INTERVAL_SECONDS)
+                try:
+                    response = requests.post(
+                        endpoint,
+                        headers={
+                            "x-goog-api-key": GEMINI_KEY,
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                        timeout=(25, 120),
+                    )
+                except (
+                    requests.exceptions.Timeout,
+                    requests.exceptions.ConnectionError,
+                ) as exc:
+                    model_non_format_failure = True
+                    if attempt < max_attempts:
+                        wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
+                        print(
+                            f"modelo de IA sem resposta no modelo {model} "
+                            f"({type(exc).__name__}); nova tentativa em {wait_seconds}s."
+                        )
+                        time.sleep(wait_seconds)
+                        continue
+                    model_error = (
+                        f"falha de rede/timeout após {max_attempts} tentativas: {exc}"
+                    )
+                    break
+
+                if not response.ok:
+                    detail = response.text[:1500]
+                    model_non_format_failure = True
+                    if response.status_code == 429:
+                        try:
+                            reserve_ai_slot(interval_seconds=60.0)
+                        except Exception as cooldown_error:
+                            print(f"Aviso: não foi possível aplicar cooldown global após HTTP 429: {cooldown_error}")
+                        model_error = f"HTTP 429 (limite de uso): {detail}"
+                        break
+                    if response.status_code == 503:
+                        model_error = f"HTTP 503 (modelo temporariamente indisponível): {detail}"
+                        break
+                    if response.status_code in retryable_statuses:
+                        if attempt < max_attempts:
+                            retry_after = (getattr(response, "headers", {}) or {}).get("Retry-After", "")
+                            try:
+                                wait_seconds = float(retry_after)
+                            except (TypeError, ValueError):
+                                wait_seconds = min(60, 10 * (2 ** (attempt - 1)))
+                            wait_seconds = max(12, min(wait_seconds, 90))
+                            print(
+                                f"modelo de IA temporariamente indisponível no modelo {model} "
+                                f"(HTTP {response.status_code}); nova tentativa em {wait_seconds:.0f}s."
+                            )
+                            time.sleep(wait_seconds)
+                            continue
+                        model_error = f"HTTP {response.status_code} após {max_attempts} tentativas: {detail}"
+                        break
+                    raise RuntimeError(
+                        f"modelo de IA API retornou HTTP {response.status_code} no modelo {model}: {detail}"
+                    )
+
+                try:
+                    data = response.json()
+                    candidates = data.get("candidates") or []
+                    candidate = candidates[0] if candidates else {}
+                    parts = candidate.get("content", {}).get("parts", [])
+                    output = "\n".join(
+                        part.get("text", "")
+                        for part in parts
+                        if isinstance(part, dict)
+                        and isinstance(part.get("text"), str)
+                        and not part.get("thought")
+                    ).strip()
+                    if not output:
+                        finish_reason = candidate.get("finishReason") or "não informado"
+                        raise ValueError(f"resposta sem texto utilizável (finishReason={finish_reason})")
+                    parsed = _parse_ai_json_output(output)
+                    print(f"modelo de IA respondeu com o modelo {model}.")
+                    return parsed
+                except Exception as exc:
+                    candidate = candidates[0] if "candidates" in locals() and candidates else {}
+                    finish_reason = candidate.get("finishReason") or "não informado"
+                    usage = data.get("usageMetadata") if "data" in locals() and isinstance(data, dict) else {}
+                    output_tokens = (usage or {}).get("candidatesTokenCount", "não informado")
+                    model_format_failure = True
+                    model_error = (
+                        f"resposta inválida ({type(exc).__name__}; finishReason={finish_reason}; "
+                        f"tokens_de_saida={output_tokens}): {str(exc)[:500]}"
+                    )
+                    break
+
+            saw_format_failure = saw_format_failure or model_format_failure
+            saw_non_format_failure = saw_non_format_failure or model_non_format_failure
+            failures.append(f"{model}: {model_error or 'falha não especificada'}")
+            if model != GEMINI_MODELS[-1]:
+                print(f"O modelo {model} falhou. Acionando somente o próximo modelo autorizado.")
 
     message = (
-        "Nenhum dos modelos Gemini configurados conseguiu processar a solicitação. "
+        "Nenhum dos provedores/modelos de IA configurados conseguiu processar a solicitação. "
         + " | ".join(failures)
     )
-    # Só divide o conteúdo quando o problema foi efetivamente de formato/truncamento.
-    # HTTP 429/503, indisponibilidade e erros de rede não são resolvidos com lotes menores.
+    # Só divide o conteúdo quando todos os provedores disponíveis falharam por formato/truncamento.
     if saw_format_failure and not saw_non_format_failure:
-        raise GeminiResponseFormatError(message)
+        raise AIResponseFormatError(message)
     raise RuntimeError(message)
-
 
 def split_text_for_retry(text: str) -> tuple[str, str] | None:
     """Divide um trecho em um limite legível, preservando todos os caracteres."""
@@ -1145,12 +1228,12 @@ RETORNE SOMENTE JSON no formato {{"items":[{{"page_start":1,"page_end":1,"type":
 TEXTO:
 {chunk['text']}"""
     try:
-        result = gemini_json(prompt, 16000)
-    except GeminiResponseFormatError as exc:
+        result = ai_json(prompt, 16000)
+    except AIResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
             print(
-                "Resposta JSON incompleta do Gemini; "
+                "Resposta JSON incompleta do modelo; "
                 f"dividindo o lote (nível {_retry_depth + 1}/4; "
                 f"{len(chunk.get('text') or ''):,} caracteres) e reprocessando."
             )
@@ -1169,16 +1252,16 @@ TEXTO:
         raise
     if isinstance(result, list):
         items = result
-        print("Aviso: Gemini retornou uma lista na raiz; formato normalizado para items.")
+        print("Aviso: modelo de IA retornou uma lista na raiz; formato normalizado para items.")
     elif isinstance(result, dict):
         items = result.get("items", [])
     else:
-        raise RuntimeError("A segmentação do Gemini não retornou um objeto nem uma lista.")
+        raise RuntimeError("A segmentação do modelo não retornou um objeto nem uma lista.")
     if not isinstance(items, list):
-        raise RuntimeError("A segmentação do Gemini não contém uma lista válida em 'items'.")
+        raise RuntimeError("A segmentação do modelo não contém uma lista válida em 'items'.")
     for item in items:
         if not isinstance(item, dict):
-            raise RuntimeError("A lista de publicações do Gemini contém um item que não é objeto JSON.")
+            raise RuntimeError("A lista de publicações do modelo contém um item que não é objeto JSON.")
         if item.get("page_start") is None:
             item["page_start"] = chunk.get("start_page")
         if item.get("page_end") is None:
@@ -1225,7 +1308,7 @@ Use somente as publicações listadas. Descreva os principais assuntos e tipos d
 
 PUBLICAÇÕES:
 {json.dumps(summaries, ensure_ascii=False)}"""
-    result = gemini_json(prompt, 1200)
+    result = ai_json(prompt, 1200)
     if isinstance(result, dict) and clean_str(result.get("summary")):
         return clean_str(result.get("summary"))
     return (
@@ -1318,7 +1401,7 @@ def compact_publication_for_analysis(
     publication: dict[str, Any]
 ) -> dict[str, Any]:
     """
-    Prepara a representação da publicação enviada ao Gemini.
+    Prepara a representação da publicação enviada ao modelo de IA.
 
     A mesma representação é utilizada para gerar a assinatura individual
     e para compor o prompt, evitando divergências entre o cache e a análise.
@@ -1398,32 +1481,32 @@ PUBLICAÇÕES DO LOTE:
 Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}}]}}."""
 
     try:
-        parsed = gemini_json(prompt, 6000)
+        parsed = ai_json(prompt, 6000)
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
             items = parsed["items"]
         else:
-            raise ValueError("O Gemini não retornou uma lista JSON de classificações.")
+            raise ValueError("O modelo não retornou uma lista JSON de classificações.")
 
         valid_ids = {clean_str(publication.get("id")) for publication in publications}
         by_id: dict[str, dict[str, Any]] = {}
         for item in items:
             if not isinstance(item, dict):
-                raise ValueError("O Gemini retornou item de classificação em formato inválido.")
+                raise ValueError("O modelo de IA retornou item de classificação em formato inválido.")
             publication_id = clean_str(item.get("publication_id"))
             if not publication_id or publication_id not in valid_ids or publication_id in by_id:
-                raise ValueError("O Gemini retornou identificador ausente, repetido ou estranho ao lote.")
+                raise ValueError("O modelo de IA retornou identificador ausente, repetido ou estranho ao lote.")
             by_id[publication_id] = item
 
         missing = valid_ids - set(by_id)
         if missing:
             raise ValueError(
-                f"O Gemini deixou {len(missing)} publicação(ões) sem classificação."
+                f"O modelo de IA deixou {len(missing)} publicação(ões) sem classificação."
             )
         return by_id
 
-    except (GeminiResponseFormatError, ValueError) as exc:
+    except (AIResponseFormatError, ValueError) as exc:
         if len(publications) > 1 and _retry_depth < 4:
             midpoint = len(publications) // 2
             print(
@@ -1451,7 +1534,7 @@ def user_publication_cache_signature(
     Gera uma assinatura individual para cada publicação.
 
     O resultado depende dos temas ativos e do conteúdo efetivamente
-    enviado ao Gemini para classificar aquela publicação.
+    enviado ao modelo de IA para classificar aquela publicação.
     """
     signature_source = {
         "theme_signature": theme_cache_signature,
@@ -1478,7 +1561,7 @@ def analyze_edition_for_users(
 
     Quando only_user_id é informado, processa somente aquela conta.
     Cada lote concluído é salvo imediatamente, permitindo retomar a análise
-    sem repetir chamadas ao Gemini que já foram concluídas.
+    sem repetir chamadas ao modelo de IA que já foram concluídas.
     """
 
     themes_all = db_get_all("themes", {
@@ -1612,7 +1695,7 @@ def analyze_edition_for_users(
                 for row in previous_rows
             }
 
-            # Usuário sem temas ativos: conclui sem chamar o Gemini.
+            # Usuário sem temas ativos: conclui sem chamar o modelo de IA.
             if not active_themes:
                 db_patch(
                     "user_publication_matches",
@@ -1735,7 +1818,7 @@ def analyze_edition_for_users(
 
                 new_rows: list[dict[str, Any]] = []
 
-                # Só chama o Gemini para publicações que ainda não tenham
+                # Só chama o modelo de IA para publicações que ainda não tenham
                 # sido classificadas com a assinatura individual atual.
                 if publications_to_classify:
                     by_id = classify_user_publication_batch(
@@ -1844,7 +1927,7 @@ TEMAS DO USUÁRIO: {json.dumps([t['name'] for t in themes_for_prompt], ensure_as
 DESTAQUES: {json.dumps(highlights, ensure_ascii=False)}"""
 
                 try:
-                    summary_parsed = gemini_json(summary_prompt, 1200)
+                    summary_parsed = ai_json(summary_prompt, 1200)
 
                     if isinstance(summary_parsed, dict):
                         summary = clean_str(
@@ -2198,7 +2281,7 @@ def process_source(source: dict[str, Any]) -> None:
             print(f"Segmentando lote {number}/{len(chunks)} (páginas {chunk['start_page']}–{chunk['end_page']}).")
             all_items.extend(classify_chunk(chunk, edition_date))
             # O intervalo entre chamadas já é controlado globalmente
-            # por reserve_gemini_slot(); não é necessária outra pausa aqui.
+            # por reserve_ai_slot(); não é necessária outra pausa aqui.
 
         deduped: dict[str, dict[str, Any]] = {}
         for item in all_items:
@@ -2212,7 +2295,7 @@ def process_source(source: dict[str, Any]) -> None:
 
         publications = list(deduped.values())
         if not publications:
-            raise RuntimeError("O Gemini não segmentou nenhuma publicação a partir do PDF validado. A edição anterior, caso exista, foi preservada.")
+            raise RuntimeError("O modelo não segmentou nenhuma publicação a partir do PDF validado. A edição anterior, caso exista, foi preservada.")
 
         rows = []
         for item in publications:
