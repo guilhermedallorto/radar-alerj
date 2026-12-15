@@ -1,4 +1,5 @@
 name: Radar ALERJ — primeira coleta Cloudflare
+# Execução única para verificar as credenciais e o provedor Cloudflare em 2026-12-15.
 
 on:
   workflow_dispatch:
