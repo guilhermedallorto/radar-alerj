@@ -10,110 +10,116 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-async function reserveGeminiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
-  const { data, error } = await supabase.rpc("reserve_gemini_slot", {
-    p_interval_seconds: intervalSeconds,
-  });
-  if (error) throw new Error("Não foi possível reservar o intervalo global da API Gemini: " + error.message);
+async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
+  const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
+  if (error) throw new Error("Não foi possível reservar o intervalo global da IA: " + error.message);
   const reservation = Array.isArray(data) ? data[0] : data;
-  const reservedAt = Date.parse(String(reservation ?? ""));
-  if (!Number.isFinite(reservedAt)) {
-    throw new Error("O Supabase não retornou um horário válido para a reserva da API Gemini.");
-  }
+  const reservedAt = Date.parse(String(reservation || ""));
+  if (!Number.isFinite(reservedAt)) throw new Error("Horário inválido retornado pelo Supabase.");
   const waitMs = reservedAt - Date.now();
-  if (waitMs > 0) {
-    console.log("Horário global reservado; aguardando " + (waitMs / 1000).toFixed(1) + "s fora do RPC.");
-    await sleep(waitMs);
-  }
+  if (waitMs > 0) await sleep(waitMs);
 }
 
-async function callGemini(
-  supabase: any,
-  apiKey: string,
-  prompt: string,
-  maxOutputTokens = 2200,
-): Promise<string> {
-  const retryableStatuses = new Set([500, 502, 503, 504]);
-
-  for (const model of GEMINI_MODELS) {
-    let modelError = "";
+async function callAI(supabase: any, prompt: string, maxOutputTokens = 2200): Promise<string> {
+  const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID");
+  const cloudflareToken = Deno.env.get("CLOUDFLARE_API_TOKEN");
+  const cloudflareModel = Deno.env.get("CLOUDFLARE_AI_MODEL") || "@cf/google/gemma-4-26b-a4b-it";
+  const geminiKey = Deno.env.get("GEMINI_API_KEY");
+  if (Boolean(accountId) !== Boolean(cloudflareToken)) throw new Error("Configure juntos CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.");
+  if (!cloudflareToken && !geminiKey) throw new Error("Nenhum provedor de IA está configurado.");
+  const failures: string[] = [];
+  if (accountId && cloudflareToken) {
+    let detail = "falha não especificada";
     for (let attempt = 1; attempt <= 2; attempt++) {
-      await reserveGeminiSlot(supabase, 12.0);
-
+      await reserveAiSlot(supabase, 12.0);
       let response: Response;
       try {
-        response = await fetch(
-          "https://generativelanguage.googleapis.com/v1beta/models/" +
-            encodeURIComponent(model) + ":generateContent",
-          {
-            method: "POST",
-            headers: { "x-goog-api-key": apiKey, "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{ role: "user", parts: [{ text: prompt }] }],
-              generationConfig: { maxOutputTokens },
-            }),
-          },
-        );
+        response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + encodeURIComponent(accountId) + "/ai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + cloudflareToken, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: cloudflareModel,
+            messages: [{ role: "user", content: prompt }],
+            max_completion_tokens: maxOutputTokens,
+            temperature: 0.2,
+            chat_template_kwargs: { enable_thinking: false },
+          }),
+        });
       } catch (error) {
-        modelError = "falha de rede: " + String(error);
-        if (attempt < 2) {
-          await sleep(Math.min(12000 * (2 ** (attempt - 1)), 30000));
-          continue;
-        }
+        detail = "falha de rede: " + String(error);
+        if (attempt < 2) { await sleep(12000); continue; }
         break;
       }
-
       if (!response.ok) {
-        const detail = (await response.text()).slice(0, 700);
+        const message = (await response.text()).slice(0, 700);
+        detail = "HTTP " + response.status + ": " + message;
         if (response.status === 429) {
-          modelError = "HTTP 429 (limite de uso): " + detail;
-          try { await reserveGeminiSlot(supabase, 60.0); }
-          catch (cooldownError) { console.warn("Não foi possível aplicar cooldown global após HTTP 429:", cooldownError); }
+          try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
           break;
         }
-        if (response.status === 503) {
-          modelError = "HTTP 503 (modelo temporariamente indisponível): " + detail;
-          break;
-        }
-        if (!retryableStatuses.has(response.status)) {
-          throw new Error("Gemini HTTP " + response.status + " no modelo " + model + ": " + detail);
-        }
-        modelError = "HTTP " + response.status + ": " + detail;
-        if (attempt < 2) {
-          const retryAfter = Number(response.headers.get("Retry-After"));
-          const delay = Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 30000)
-            : Math.min(12000 * (2 ** (attempt - 1)), 30000);
-          await sleep(delay);
-          continue;
-        }
+        if (response.status === 503) break;
+        if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
         break;
       }
-
-      const payload = await response.json();
-      const answer = (payload.candidates || [])
-        .flatMap((candidate: any) => candidate.content?.parts || [])
-        .filter((part: any) => typeof part.text === "string" && !part.thought)
-        .map((part: any) => part.text)
-        .join("\n")
-        .trim();
-      if (answer) {
-        console.log("Gemini respondeu com o modelo " + model + ".");
-        return answer;
-      }
-      modelError = "resposta sem texto utilizável";
-      break;
+      try {
+        const payload = await response.json();
+        const choices = payload.choices || [];
+        const firstChoice = choices.length ? choices[0] : {};
+        const message = firstChoice.message || {};
+        const content = message.content;
+        if (typeof content !== "string" || !content.trim()) throw new Error("resposta vazia");
+        console.log("Cloudflare Workers AI respondeu com " + cloudflareModel + ".");
+        return content.trim();
+      } catch (error) { detail = "resposta inválida: " + String(error); break; }
     }
-
-    console.warn(
-      "Modelo Gemini " + model + " falhou (" + modelError +
-      "). " + (model === GEMINI_MODELS[0] ? "Acionando apenas o modelo secundário autorizado." : ""),
-    );
+    failures.push("Cloudflare " + cloudflareModel + ": " + detail);
+    console.warn("Workers AI falhou; acionando Gemini como contingência. " + detail);
   }
-
-  throw new Error("Os dois modelos Gemini configurados falharam.");
+  if (geminiKey) {
+    for (const model of GEMINI_MODELS) {
+      let detail = "falha não especificada";
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await reserveAiSlot(supabase, 12.0);
+        let response: Response;
+        try {
+          response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent", {
+            method: "POST",
+            headers: { "x-goog-api-key": geminiKey, "Content-Type": "application/json" },
+            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens } }),
+          });
+        } catch (error) {
+          detail = "falha de rede: " + String(error);
+          if (attempt < 2) { await sleep(12000); continue; }
+          break;
+        }
+        if (!response.ok) {
+          const message = (await response.text()).slice(0, 700);
+          detail = "HTTP " + response.status + ": " + message;
+          if (response.status === 429) {
+            try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
+            break;
+          }
+          if (response.status === 503) break;
+          if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
+          break;
+        }
+        try {
+          const payload = await response.json();
+          const candidates = payload.candidates || [];
+          const candidate = candidates.length ? candidates[0] : {};
+          const parts = candidate.content && candidate.content.parts ? candidate.content.parts : [];
+          const content = parts.filter((part: any) => typeof part.text === "string" && !part.thought).map((part: any) => part.text).join("\n").trim();
+          if (!content) throw new Error("resposta vazia");
+          console.log("Gemini respondeu com o modelo " + model + ".");
+          return content;
+        } catch (error) { detail = "resposta inválida: " + String(error); break; }
+      }
+      failures.push("Gemini " + model + ": " + detail);
+      console.warn("Gemini " + model + " falhou: " + detail);
+    }
+  }
+  throw new Error("Todos os provedores/modelos de IA configurados falharam. " + failures.join(" | "));
 }
-
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return json({ error: "Método não permitido." }, 405);
@@ -190,9 +196,6 @@ Deno.serve(async (req: Request) => {
     };
   });
 
-  const geminiKey = Deno.env.get("GEMINI_API_KEY");
-  if (!geminiKey) return json({ error: "A chave da API Gemini ainda não foi configurada no Supabase." }, 503);
-
   // Recupera datas das edições pelo identificador, sempre dentro do conjunto visível ao usuário.
   const editionIds = [...new Set(sources.map((s: any) => s.edition_id))];
   const { data: editions } = await supabase.from("editions").select("id,edition_date,edition_label,edition_type").in("id", editionIds);
@@ -209,7 +212,7 @@ PERGUNTA: ${question}
 PUBLICAÇÕES ENCONTRADAS:
 ${JSON.stringify(groundedSources)}`;
 
-  const answer = await callGemini(supabase, geminiKey, prompt, 2200);
+  const answer = await callAI(supabase, prompt, 2200);
   return json({ answer, sources: groundedSources.map((s: any) => ({ ref: s.ref, title: s.title, kind: s.kind, editionDate: s.edition_date, editionType: s.edition_type, pageStart: s.page_start, pageEnd: s.page_end, sourceUrl: s.source_url, themes: s.themes })) });
 });
 
