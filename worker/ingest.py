@@ -34,7 +34,7 @@ SELECT_DATE = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_selecio
 TZ = "America/Sao_Paulo"
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 CLOUDFLARE_DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it"
-CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_AI_MODEL", CLOUDFLARE_DEFAULT_MODEL).strip()
+CLOUDFLARE_MODEL = (os.getenv("CLOUDFLARE_AI_MODEL") or CLOUDFLARE_DEFAULT_MODEL).strip()
 
 # Limitador global do Supabase: no máximo 5 chamadas de IA por minuto,
 # somando coletor, análises individuais e perguntas dos usuários.
