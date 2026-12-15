@@ -20,7 +20,7 @@ jobs:
       SUPABASE_PROJECT_ID: ${{ vars.SUPABASE_PROJECT_ID }}
     steps:
       - name: Baixar código
-        uses: actions/checkout@de0fac2ae0c42d6cde5d9f3e7b6ec3e5c9a6e5e1 # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
