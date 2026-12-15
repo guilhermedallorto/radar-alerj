@@ -881,7 +881,7 @@ def reserve_ai_slot(
     O RPC atualiza a próxima vaga e retorna imediatamente; a espera ocorre
     neste processo, nunca dentro de uma transação/PostgREST.
     """
-    endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_ai_slot"
+    endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_gemini_slot"
     response = requests.post(
         endpoint,
         headers=supabase_headers(),
