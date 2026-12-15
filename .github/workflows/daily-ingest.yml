@@ -1,6 +1,9 @@
 name: Radar ALERJ — coleta e verificação de edições
 
 on:
+  push:
+    branches:
+      - main
   # O agendamento passa a ser controlado pelo Supabase Cron.
   # O Supabase dispara este workflow via workflow_dispatch nos horários locais definidos.
   workflow_dispatch:
@@ -51,8 +54,8 @@ jobs:
         if: steps.weekday-check.outputs.skip != 'true'
         env:
           RADAR_EVENT_NAME: ${{ github.event_name }}
-          RADAR_SCAN_MODE: ${{ inputs.scan_mode || 'both' }}
-          RADAR_EDITION_DATE: ${{ inputs.edition_date || 'mais recente' }}
+          RADAR_SCAN_MODE: regular
+          RADAR_EDITION_DATE: 2026-12-15
         run: |
           echo "Evento: ${RADAR_EVENT_NAME}"
           echo "Modo solicitado: ${RADAR_SCAN_MODE}"
@@ -90,6 +93,6 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          EDITION_SCAN_MODE: ${{ inputs.scan_mode || 'both' }}
-          EDITION_TARGET_DATE: ${{ inputs.edition_date || '' }}
+          EDITION_SCAN_MODE: regular
+          EDITION_TARGET_DATE: '2026-12-15'
         run: python worker/ingest.py
