@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, GeminiResponseFormatError, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
+from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, AIResponseFormatError, GeminiResponseFormatError, _parse_ai_json_output, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -284,6 +284,81 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(classified), {"pub-1", "pub-2"})
         self.assertEqual(len(calls), 3)
 
+
+    def test_parser_merges_concatenated_json_objects_without_losing_items(self):
+        output = (
+            '{"items":[{"page":1}]}\\n'
+            '{"items":[{"page":2}]}'
+        )
+        self.assertEqual(
+            _parse_ai_json_output(output),
+            {"items": [{"page": 1}, {"page": 2}]},
+        )
+
+    def test_parser_rejects_unstructured_trailing_content(self):
+        with self.assertRaises(ValueError):
+            _parse_ai_json_output('{"items":[]} texto fora do JSON')
+
+    def test_format_failure_triggers_chunk_recovery_when_other_providers_are_unavailable(self):
+        calls = []
+
+        class FakeResponse:
+            def __init__(self, status_code, payload=None, text=""):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self.payload = payload or {}
+                self.text = text
+                self.headers = {}
+
+            def json(self):
+                return self.payload
+
+        malformed = {
+            "candidates": [{
+                "content": {"parts": [{"text": '{"items":[]} conteúdo inválido'}]},
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {"candidatesTokenCount": 20},
+        }
+        valid = {
+            "candidates": [{
+                "content": {"parts": [{"text": '{"items":[]}'}]},
+                "finishReason": "STOP",
+            }],
+            "usageMetadata": {"candidatesTokenCount": 10},
+        }
+
+        def fake_post(url, **kwargs):
+            calls.append(url)
+            if "api.cloudflare.com" in url:
+                return FakeResponse(
+                    429,
+                    text='{"errors":[{"message":"you have used up your daily free allocation"}]}',
+                )
+            if "gemini-3.5-flash-lite" in url:
+                return FakeResponse(503, text='{"error":{"message":"temporary overload"}}')
+            if len(calls) == 3:
+                return FakeResponse(200, payload=malformed)
+            return FakeResponse(200, payload=valid)
+
+        with patch("worker.ingest.CLOUDFLARE_ACCOUNT_ID", "test-account"), \\
+             patch("worker.ingest.CLOUDFLARE_API_TOKEN", "test-token"), \\
+             patch("worker.ingest.CLOUDFLARE_QUOTA_EXHAUSTED", False), \\
+             patch("worker.ingest.reserve_gemini_slot", return_value=None) as reserve, \\
+             patch("worker.ingest.requests.post", side_effect=fake_post):
+            with self.assertRaises(AIResponseFormatError):
+                gemini_json("primeiro prompt")
+            self.assertTrue(__import__("worker.ingest", fromlist=["CLOUDFLARE_QUOTA_EXHAUSTED"]).CLOUDFLARE_QUOTA_EXHAUSTED)
+            self.assertEqual(gemini_json("segundo prompt"), {"items": []})
+
+        cloudflare_calls = [url for url in calls if "api.cloudflare.com" in url]
+        self.assertEqual(len(cloudflare_calls), 1)
+        cooldowns = [
+            call.kwargs.get("interval_seconds")
+            for call in reserve.call_args_list
+            if call.kwargs.get("interval_seconds") == 60.0
+        ]
+        self.assertEqual(cooldowns, [60.0])
 
     def test_gemini_falls_back_only_to_the_configured_secondary_model(self):
         self.assertEqual(
