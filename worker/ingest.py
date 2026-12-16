@@ -55,6 +55,9 @@ if not SUPABASE_KEY:
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 CLOUDFLARE_ACCOUNT_ID = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip() or None
 CLOUDFLARE_API_TOKEN = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip() or None
+# Evita repetir chamadas após esgotamento explícito da cota diária gratuita.
+# O sinalizador dura somente este processo; a próxima execução volta a verificar.
+CLOUDFLARE_QUOTA_EXHAUSTED = False
 if bool(CLOUDFLARE_ACCOUNT_ID) != bool(CLOUDFLARE_API_TOKEN):
     raise RuntimeError("Configure juntos os secrets CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.")
 if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) and not GEMINI_KEY:
@@ -925,8 +928,39 @@ class AIResponseFormatError(RuntimeError):
 GeminiResponseFormatError = AIResponseFormatError
 
 
+def _merge_ai_json_fragments(values: list[dict[str, Any] | list[Any]]) -> dict[str, Any] | list[Any]:
+    """Combina saídas JSON completas concatenadas, sem descartar itens."""
+    if len(values) == 1:
+        return values[0]
+    if all(isinstance(value, list) for value in values):
+        return [item for value in values for item in value]
+    if all(isinstance(value, dict) for value in values):
+        dictionaries = [value for value in values if isinstance(value, dict)]
+        if all(isinstance(value.get("items"), list) for value in dictionaries):
+            merged: dict[str, Any] = {}
+            for value in dictionaries:
+                for key, item in value.items():
+                    if key == "items":
+                        continue
+                    if key in merged and merged[key] != item:
+                        raise ValueError(
+                            f"Fragmentos JSON concatenados divergem no campo {key!r}."
+                        )
+                    merged[key] = item
+            merged["items"] = [
+                item
+                for value in dictionaries
+                for item in value["items"]
+            ]
+            return merged
+    raise ValueError(
+        "A resposta contém múltiplos valores JSON incompatíveis; "
+        "o conteúdo não foi descartado."
+    )
+
+
 def _parse_ai_json_output(output: str) -> dict[str, Any] | list[Any]:
-    """Remove cercas Markdown e valida a estrutura JSON recebida."""
+    """Remove cercas Markdown e valida uma ou mais estruturas JSON completas."""
     code_fence = chr(96) * 3
     candidate_json = output.strip()
     if candidate_json.startswith(code_fence):
@@ -935,10 +969,24 @@ def _parse_ai_json_output(output: str) -> dict[str, Any] | list[Any]:
             + re.escape(code_fence) + "$"
         )
         candidate_json = re.sub(fence_pattern, "", candidate_json, flags=re.I).strip()
-    parsed = json.loads(candidate_json)
-    if not isinstance(parsed, (dict, list)):
-        raise ValueError("A resposta deve ser um objeto ou uma lista JSON.")
-    return parsed
+
+    decoder = json.JSONDecoder()
+    values: list[dict[str, Any] | list[Any]] = []
+    position = 0
+    while position < len(candidate_json):
+        while position < len(candidate_json) and candidate_json[position].isspace():
+            position += 1
+        if position >= len(candidate_json):
+            break
+        parsed, end = decoder.raw_decode(candidate_json, position)
+        if not isinstance(parsed, (dict, list)):
+            raise ValueError("A resposta deve conter objetos ou listas JSON.")
+        values.append(parsed)
+        position = end
+
+    if not values:
+        raise ValueError("A resposta não contém uma estrutura JSON.")
+    return _merge_ai_json_fragments(values)
 
 
 def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list[Any]:
@@ -946,6 +994,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
     Solicita JSON usando Cloudflare Workers AI primeiro e Gemini como contingência.
     O modelo Cloudflare é configurável por CLOUDFLARE_AI_MODEL; o padrão é Gemma 4.
     """
+    global CLOUDFLARE_QUOTA_EXHAUSTED
     failures: list[str] = []
     retryable_statuses = {500, 502, 504}
     max_attempts = 2
@@ -953,7 +1002,7 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
     saw_non_format_failure = False
 
     # 1. Provedor primário: Cloudflare Workers AI (REST API compatível com Chat Completions).
-    if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
+    if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN and not CLOUDFLARE_QUOTA_EXHAUSTED:
         endpoint = (
             "https://api.cloudflare.com/client/v4/accounts/"
             f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions"
@@ -1003,6 +1052,16 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
                 detail = response.text[:1500]
                 model_non_format_failure = True
                 if response.status_code == 429:
+                    quota_detail = detail.lower()
+                    if (
+                        "daily free allocation" in quota_detail
+                        or "used up your daily" in quota_detail
+                    ):
+                        CLOUDFLARE_QUOTA_EXHAUSTED = True
+                        print(
+                            "A cota diária gratuita da Cloudflare foi esgotada; "
+                            "esta execução seguirá diretamente pelo fallback Gemini."
+                        )
                     try:
                         reserve_gemini_slot(interval_seconds=60.0)
                     except Exception as cooldown_error:
@@ -1182,8 +1241,11 @@ def ai_json(prompt: str, max_output_tokens: int = 8000) -> dict[str, Any] | list
         "Nenhum dos provedores/modelos de IA configurados conseguiu processar a solicitação. "
         + " | ".join(failures)
     )
-    # Só divide o conteúdo quando todos os provedores disponíveis falharam por formato/truncamento.
-    if saw_format_failure and not saw_non_format_failure:
+    # Se os provedores disponíveis falharam e ao menos a última resposta recebida
+    # veio malformada, o chamador pode dividir o lote. Uma indisponibilidade
+    # anterior (p.ex. quota Cloudflare ou HTTP 503 no primeiro Gemini) não deve
+    # impedir a recuperação pelo segundo modelo autorizado.
+    if saw_format_failure:
         raise AIResponseFormatError(message)
     raise RuntimeError(message)
 
