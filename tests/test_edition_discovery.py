@@ -286,10 +286,7 @@ class EditionDiscoveryTests(unittest.TestCase):
 
 
     def test_parser_merges_concatenated_json_objects_without_losing_items(self):
-        output = (
-            '{"items":[{"page":1}]}\\n'
-            '{"items":[{"page":2}]}'
-        )
+        output = '{"items":[{"page":1}]}{"items":[{"page":2}]}'
         self.assertEqual(
             _parse_ai_json_output(output),
             {"items": [{"page": 1}, {"page": 2}]},
@@ -341,15 +338,19 @@ class EditionDiscoveryTests(unittest.TestCase):
                 return FakeResponse(200, payload=malformed)
             return FakeResponse(200, payload=valid)
 
-        with patch("worker.ingest.CLOUDFLARE_ACCOUNT_ID", "test-account"), \\
-             patch("worker.ingest.CLOUDFLARE_API_TOKEN", "test-token"), \\
-             patch("worker.ingest.CLOUDFLARE_QUOTA_EXHAUSTED", False), \\
-             patch("worker.ingest.reserve_gemini_slot", return_value=None) as reserve, \\
-             patch("worker.ingest.requests.post", side_effect=fake_post):
-            with self.assertRaises(AIResponseFormatError):
-                gemini_json("primeiro prompt")
-            self.assertTrue(__import__("worker.ingest", fromlist=["CLOUDFLARE_QUOTA_EXHAUSTED"]).CLOUDFLARE_QUOTA_EXHAUSTED)
-            self.assertEqual(gemini_json("segundo prompt"), {"items": []})
+        with patch("worker.ingest.CLOUDFLARE_ACCOUNT_ID", "test-account"):
+            with patch("worker.ingest.CLOUDFLARE_API_TOKEN", "test-token"):
+                with patch("worker.ingest.CLOUDFLARE_QUOTA_EXHAUSTED", False):
+                    with patch("worker.ingest.reserve_gemini_slot", return_value=None) as reserve:
+                        with patch("worker.ingest.requests.post", side_effect=fake_post):
+                            with self.assertRaises(AIResponseFormatError):
+                                gemini_json("primeiro prompt")
+                            quota_flag = __import__(
+                                "worker.ingest",
+                                fromlist=["CLOUDFLARE_QUOTA_EXHAUSTED"],
+                            ).CLOUDFLARE_QUOTA_EXHAUSTED
+                            self.assertTrue(quota_flag)
+                            self.assertEqual(gemini_json("segundo prompt"), {"items": []})
 
         cloudflare_calls = [url for url in calls if "api.cloudflare.com" in url]
         self.assertEqual(len(cloudflare_calls), 1)
