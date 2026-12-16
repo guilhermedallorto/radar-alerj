@@ -854,6 +854,36 @@ def log_run(
         db_post("ingestion_runs", {"status": status, **payload})
 
 
+def update_run_progress(
+    run_id: str | None,
+    message: str,
+    edition_date: str,
+    edition_type: str,
+    edition_key: str | None = None,
+) -> None:
+    """Atualiza somente a mensagem de uma execução ainda ativa, sem finalizá-la."""
+    if not run_id:
+        return
+    payload: dict[str, Any] = {"message": message}
+    if edition_date:
+        payload["edition_date"] = edition_date
+    if edition_type:
+        payload["edition_type"] = edition_type
+    if edition_key:
+        payload["edition_key"] = edition_key
+    try:
+        # O filtro status=running evita que uma atualização atrasada sobrescreva
+        # o resultado final já registrado para esta execução.
+        db_patch(
+            "ingestion_runs",
+            {"id": f"eq.{run_id}", "status": "eq.running"},
+            payload,
+        )
+    except Exception as exc:
+        # Uma falha meramente visual não deve interromper a coleta do Diário.
+        print(f"Aviso: não foi possível atualizar o progresso da coleta: {exc}", file=sys.stderr)
+
+
 def ai_slot_wait_seconds(reserved_at: Any, now: datetime | None = None) -> float:
     """Calcula a espera local até o horário UTC reservado atomicamente no Supabase."""
     if isinstance(reserved_at, (list, tuple)):
@@ -2357,9 +2387,29 @@ def process_source(source: dict[str, Any]) -> None:
             raise RuntimeError("Não foi possível criar lotes de texto a partir do PDF da Parte II.")
 
         all_items: list[dict[str, Any]] = []
+        update_run_progress(
+            run_id,
+            f"PDF validado e extraído ({len(pages)} páginas). "
+            f"Iniciando segmentação de {len(chunks)} lotes.",
+            edition_date,
+            edition_type,
+            edition_key,
+        )
         for number, chunk in enumerate(chunks, start=1):
             print(f"Segmentando lote {number}/{len(chunks)} (páginas {chunk['start_page']}–{chunk['end_page']}).")
             all_items.extend(classify_chunk(chunk, edition_date))
+            # Atualiza a interface no primeiro lote e depois a cada cinco,
+            # sem modificar a frequência de chamadas aos provedores de IA.
+            if number == 1 or number % 5 == 0 or number == len(chunks):
+                update_run_progress(
+                    run_id,
+                    f"Segmentando Parte II · Poder Legislativo: "
+                    f"lote {number}/{len(chunks)} concluído "
+                    f"(páginas {chunk['start_page']}–{chunk['end_page']}).",
+                    edition_date,
+                    edition_type,
+                    edition_key,
+                )
             # O intervalo entre chamadas já é controlado globalmente
             # por reserve_ai_slot(); não é necessária outra pausa aqui.
 
