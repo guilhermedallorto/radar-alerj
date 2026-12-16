@@ -8,7 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
-from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, AIResponseFormatError, GeminiResponseFormatError, _parse_ai_json_output, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, user_theme_signature
+from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, AIResponseFormatError, GeminiResponseFormatError, _parse_ai_json_output, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, update_run_progress, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
@@ -284,6 +284,38 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(classified), {"pub-1", "pub-2"})
         self.assertEqual(len(calls), 3)
 
+
+    def test_run_progress_updates_message_without_finishing_or_changing_status(self):
+        with patch("worker.ingest.db_patch") as patch_db:
+            update_run_progress(
+                "run-123",
+                "Segmentando lote 5/171.",
+                "2026-12-16",
+                "regular",
+                "regular",
+            )
+
+        patch_db.assert_called_once_with(
+            "ingestion_runs",
+            {"id": "eq.run-123", "status": "eq.running"},
+            {
+                "message": "Segmentando lote 5/171.",
+                "edition_date": "2026-12-16",
+                "edition_type": "regular",
+                "edition_key": "regular",
+            },
+        )
+
+    def test_run_progress_is_noop_without_run_id(self):
+        with patch("worker.ingest.db_patch") as patch_db:
+            update_run_progress(
+                None,
+                "Segmentando lote 1/171.",
+                "2026-12-16",
+                "regular",
+                "regular",
+            )
+        patch_db.assert_not_called()
 
     def test_parser_merges_concatenated_json_objects_without_losing_items(self):
         output = '{"items":[{"page":1}]}{"items":[{"page":2}]}'
