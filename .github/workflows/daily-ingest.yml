@@ -156,8 +156,10 @@ jobs:
           params = urlencode([
               ("select", "id,started_at,edition_date,edition_type"),
               ("status", "eq.running"),
-              ("started_at", f"gte.{lower_bound}"),
-              ("started_at", f"lt.{older_than}"),
+              (
+                  "and",
+                  f"(started_at.gte.{lower_bound},started_at.lt.{older_than})",
+              ),
           ])
           request = Request(
               f"{base_url}/rest/v1/ingestion_runs?{params}",
