@@ -30,7 +30,9 @@ concurrency:
 jobs:
   collect-and-process:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Edições extensas podem gerar mais de 150 lotes de IA. O limite anterior
+    # de 90 minutos interrompeu uma coleta real antes da persistência final.
+    timeout-minutes: 240
     steps:
       - name: Ignorar fins de semana no horário de Brasília
         id: weekday-check
@@ -96,3 +98,87 @@ jobs:
           EDITION_SCAN_MODE: ${{ inputs.scan_mode || 'both' }}
           EDITION_TARGET_DATE: ${{ inputs.edition_date || '' }}
         run: python worker/ingest.py
+
+  # Este job separado é executado mesmo quando a coleta anterior falha ou
+  # sofre timeout/cancelamento. Evita deixar o site preso em "Em andamento".
+  reconcile-interrupted-runs:
+    name: Reconciliar status de coletas interrompidas
+    if: ${{ always() }}
+    needs: collect-and-process
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Encerrar registros ainda em andamento desta execução
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          RADAR_RUN_STARTED_AT: ${{ github.run_started_at }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timedelta, timezone
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          base_url = os.environ["SUPABASE_URL"].rstrip("/")
+          secret = os.environ["SUPABASE_SECRET_KEY"]
+          run_started_at = datetime.fromisoformat(
+              os.environ["RADAR_RUN_STARTED_AT"].replace("Z", "+00:00")
+          ).astimezone(timezone.utc)
+          # Pequena margem para diferenças entre os relógios do GitHub e Postgres.
+          lower_bound = (run_started_at - timedelta(minutes=5)).isoformat()
+          now = datetime.now(timezone.utc)
+          headers = {
+              "apikey": secret,
+              "Authorization": f"Bearer {secret}",
+              "Accept": "application/json",
+          }
+
+          params = urlencode({
+              "select": "id,started_at,edition_date,edition_type",
+              "status": "eq.running",
+              "started_at": f"gte.{lower_bound}",
+          })
+          request = Request(
+              f"{base_url}/rest/v1/ingestion_runs?{params}",
+              headers=headers,
+              method="GET",
+          )
+          with urlopen(request, timeout=20) as response:
+              pending = json.loads(response.read().decode("utf-8") or "[]")
+
+          reconciled = 0
+          for row in pending:
+              patch_params = urlencode({
+                  "id": f"eq.{row['id']}",
+                  "status": "eq.running",
+              })
+              payload = json.dumps({
+                  "status": "error",
+                  "finished_at": now.isoformat(),
+                  "message": (
+                      "A execução do GitHub Actions terminou sem concluir esta coleta "
+                      "(falha, timeout ou cancelamento). O status foi reconciliado "
+                      "automaticamente para evitar indicação permanente de andamento."
+                  ),
+              }).encode("utf-8")
+              patch_headers = {
+                  **headers,
+                  "Content-Type": "application/json",
+                  "Prefer": "return=representation",
+              }
+              patch = Request(
+                  f"{base_url}/rest/v1/ingestion_runs?{patch_params}",
+                  data=payload,
+                  headers=patch_headers,
+                  method="PATCH",
+              )
+              with urlopen(patch, timeout=20) as response:
+                  changed = json.loads(response.read().decode("utf-8") or "[]")
+                  reconciled += len(changed)
+
+          print(
+              f"Reconciliação concluída. Registros interrompidos atualizados: {reconciled}."
+          )
+          PY
