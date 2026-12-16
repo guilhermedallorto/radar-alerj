@@ -29,6 +29,8 @@ concurrency:
 
 jobs:
   collect-and-process:
+    outputs:
+      started_at: ${{ steps.capture-start.outputs.started_at }}
     runs-on: ubuntu-latest
     # Edições extensas podem gerar mais de 150 lotes de IA. O limite anterior
     # de 90 minutos interrompeu uma coleta real antes da persistência final.
@@ -44,6 +46,11 @@ jobs:
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Capturar início da execução para reconciliação segura
+        id: capture-start
+        if: always()
+        run: echo "started_at=$(date -u '+%Y-%m-%dT%H:%M:%S%z')" >> "$GITHUB_OUTPUT"
 
       - name: Baixar código
         if: steps.weekday-check.outputs.skip != 'true'
@@ -112,6 +119,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          RADAR_RUN_STARTED_AT: ${{ needs.collect-and-process.outputs.started_at }}
         run: |
           python - <<'PY'
           import json
@@ -122,9 +130,22 @@ jobs:
 
           base_url = os.environ["SUPABASE_URL"].rstrip("/")
           secret = os.environ["SUPABASE_SECRET_KEY"]
+          raw_started_at = os.environ.get("RADAR_RUN_STARTED_AT", "").strip()
+          if not raw_started_at:
+              print(
+                  "Horário inicial da execução indisponível; "
+                  "nenhum registro será alterado por segurança."
+              )
+              raise SystemExit(0)
+
+          run_started_at = datetime.fromisoformat(
+              raw_started_at.replace("Z", "+00:00")
+          ).astimezone(timezone.utc)
           now = datetime.now(timezone.utc)
-          # O job de reconciliação só começa depois que o coletor terminou.
-          # Um minuto de margem evita tocar em registros recém-criados.
+          # Restringe a consulta à janela desta execução do workflow.
+          # A margem inferior cobre diferenças mínimas entre relógios;
+          # a superior exclui processos recém-criados após o encerramento.
+          lower_bound = (run_started_at - timedelta(minutes=5)).isoformat()
           older_than = (now - timedelta(minutes=1)).isoformat()
           headers = {
               "apikey": secret,
@@ -132,11 +153,12 @@ jobs:
               "Accept": "application/json",
           }
 
-          params = urlencode({
-              "select": "id,started_at,edition_date,edition_type",
-              "status": "eq.running",
-              "started_at": f"lt.{older_than}",
-          })
+          params = urlencode([
+              ("select", "id,started_at,edition_date,edition_type"),
+              ("status", "eq.running"),
+              ("started_at", f"gte.{lower_bound}"),
+              ("started_at", f"lt.{older_than}"),
+          ])
           request = Request(
               f"{base_url}/rest/v1/ingestion_runs?{params}",
               headers=headers,
