@@ -112,7 +112,6 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          RADAR_RUN_STARTED_AT: ${{ github.run_started_at }}
         run: |
           python - <<'PY'
           import json
@@ -123,12 +122,10 @@ jobs:
 
           base_url = os.environ["SUPABASE_URL"].rstrip("/")
           secret = os.environ["SUPABASE_SECRET_KEY"]
-          run_started_at = datetime.fromisoformat(
-              os.environ["RADAR_RUN_STARTED_AT"].replace("Z", "+00:00")
-          ).astimezone(timezone.utc)
-          # Pequena margem para diferenças entre os relógios do GitHub e Postgres.
-          lower_bound = (run_started_at - timedelta(minutes=5)).isoformat()
           now = datetime.now(timezone.utc)
+          # O job de reconciliação só começa depois que o coletor terminou.
+          # Um minuto de margem evita tocar em registros recém-criados.
+          older_than = (now - timedelta(minutes=1)).isoformat()
           headers = {
               "apikey": secret,
               "Authorization": f"Bearer {secret}",
@@ -138,7 +135,7 @@ jobs:
           params = urlencode({
               "select": "id,started_at,edition_date,edition_type",
               "status": "eq.running",
-              "started_at": f"gte.{lower_bound}",
+              "started_at": f"lt.{older_than}",
           })
           request = Request(
               f"{base_url}/rest/v1/ingestion_runs?{params}",
