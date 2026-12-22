@@ -1269,7 +1269,7 @@ def ai_json(
                     _log_ai_attempt(
                         "cloudflare", CLOUDFLARE_MODEL, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code, error_message=model_error,
+                        http_status=response.status_code, error_message=model_error, user_id=user_id,
                     )
                     break
 
@@ -1298,7 +1298,7 @@ def ai_json(
                 failures.append(f"{model}: {reason}")
                 _log_ai_attempt(
                     "gemini", model, operation=operation,
-                    status="skipped", attempt=0, error_message=reason,
+                    status="skipped", attempt=0, error_message=reason, user_id=user_id,
                 )
                 print(f"Gemini {model} temporariamente ignorado: {reason}.")
                 continue
@@ -1333,7 +1333,7 @@ def ai_json(
                     _log_ai_attempt(
                         "gemini", model, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        error_message=model_error,
+                        error_message=model_error, user_id=user_id,
                     )
                     if attempt < max_attempts:
                         wait_seconds = jittered_backoff(attempt, base_seconds=10, max_seconds=60)
@@ -1354,7 +1354,7 @@ def ai_json(
                     _log_ai_attempt(
                         "gemini", model, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code, error_message=detail,
+                        http_status=response.status_code, error_message=detail, user_id=user_id,
                     )
                     if response.status_code == 429:
                         AI_CIRCUITS.trip(circuit_key, 60)
@@ -1412,7 +1412,7 @@ def ai_json(
                     _log_ai_attempt(
                         "gemini", model, operation=operation,
                         status="success", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code,
+                        http_status=response.status_code, user_id=user_id,
                     )
                     print(f"Gemini respondeu com o modelo {model}.")
                     return parsed
@@ -1432,7 +1432,7 @@ def ai_json(
                     _log_ai_attempt(
                         "gemini", model, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code, error_message=model_error,
+                        http_status=response.status_code, error_message=model_error, user_id=user_id,
                     )
                     break
 
