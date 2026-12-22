@@ -3,8 +3,10 @@ name: Radar ALERJ — análise temática em fila
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - 'worker/ingest.py'
+      - 'worker/ai_resilience.py'
       - '.github/workflows/analysis-queue.yml'
 
   # Verificação periódica para recuperar tarefas que tenham ficado
