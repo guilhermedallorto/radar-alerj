@@ -8,11 +8,13 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
+from worker.ai_resilience import AI_CIRCUITS
 from worker.ingest import CHUNK_LIMIT, GEMINI_INTERVAL_SECONDS, GEMINI_MODELS, MAX_PUBLICATION_TEXT_CHARACTERS, MAX_USER_BATCH_CHARACTERS, MAX_USER_BATCH_PUBLICATIONS, AIResponseFormatError, GeminiResponseFormatError, _parse_ai_json_output, analyze_edition_for_users, build_publication_batches, classify_chunk, classify_user_publication_batch, discover_editions, find_part_ii_link, find_part_ii_links, extra_scan_dates, gemini_json, gemini_slot_wait_seconds, is_weekday, publication_key, split_text_for_retry, split_text_into_blocks, update_run_progress, user_theme_signature
 
 
 class EditionDiscoveryTests(unittest.TestCase):
     def setUp(self):
+        AI_CIRCUITS.clear()
         self.base_url = "https://www.ioerj.com.br/portal/modules/conteudoonline/do_seleciona_edicao.php?data=example"
         self.html = """
         <!doctype html>
@@ -23,6 +25,9 @@ class EditionDiscoveryTests(unittest.TestCase):
           <a href="mostra_edicao.php?session=EXTRA2">Parte II (Poder Legislativo) EDIÇÃO EXTRA</a>
         </body></html>
         """
+
+    def tearDown(self):
+        AI_CIRCUITS.clear()
 
     def test_is_weekday_rejects_saturday_and_sunday(self):
         self.assertTrue(is_weekday(date(2026, 11, 27)))  # sexta
@@ -163,7 +168,7 @@ class EditionDiscoveryTests(unittest.TestCase):
         source = ("Parágrafo de conteúdo oficial com dados e dispositivos legais.\\n\\n" * 150)
         calls = []
 
-        def fake_gemini(prompt, max_output_tokens=8000):
+        def fake_gemini(prompt, max_output_tokens=8000, **kwargs):
             calls.append((len(prompt), max_output_tokens))
             if len(prompt) > 10000:
                 raise GeminiResponseFormatError(

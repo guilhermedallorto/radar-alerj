@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { circuitRemaining, jitteredBackoffMs, logAiAttempt, openCircuit, resetCircuit, reserveAiSlot } from "../_shared/ai-resilience.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -21,6 +22,14 @@ function cleanText(value: unknown, max = 4000): string {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+function validateModelJson(text: string): void {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  const parsed = JSON.parse(cleaned);
+  if (Array.isArray(parsed)) return;
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).items)) return;
+  throw new Error("O provedor não retornou o JSON estruturado esperado.");
+}
+
 async function sha256(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -28,141 +37,257 @@ async function sha256(value: string): Promise<string> {
 }
 
 // Normaliza whitespace nas credenciais antes de montar URLs e cabeçalhos.
-async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
-  let reservation: unknown = null;
-  let lastError = "";
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
-    if (!error) {
-      reservation = Array.isArray(data) ? data[0] : data;
-      break;
-    }
-    lastError = error.message || String(error);
-    if (attempt < 3 && /timeout|57014|deadlock|lock|temporar|503|502|500/i.test(lastError)) {
-      await sleep(1500 * attempt);
-      continue;
-    }
-    throw new Error("Não foi possível reservar o intervalo global da IA após " + attempt + " tentativa(s): " + lastError);
-  }
-  const reservedAt = Date.parse(String(reservation || ""));
-  if (!Number.isFinite(reservedAt)) throw new Error("Horário inválido retornado pelo Supabase. " + lastError);
-  const waitMs = reservedAt - Date.now();
-  if (waitMs > 0) await sleep(waitMs);
-}
-
-function cleanModelJson(text: string): string {
-  return text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-}
-
-function validateModelJson(text: string): void {
-  const parsed = JSON.parse(cleanModelJson(text));
-  if (Array.isArray(parsed)) return;
-  if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).items)) return;
-  throw new Error("O provedor não retornou a lista JSON esperada.");
-}
-
-async function callAI(supabase: any, prompt: string, maxOutputTokens = 6000, jsonMode = true): Promise<string> {
+async function callAI(
+  supabase: any,
+  prompt: string,
+  maxOutputTokens = 6000,
+  jsonMode = true,
+  userId: string | null = null,
+  operation = "theme_classification",
+): Promise<string> {
   const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID")?.trim();
   const cloudflareToken = Deno.env.get("CLOUDFLARE_API_TOKEN")?.trim();
   const cloudflareModel = (Deno.env.get("CLOUDFLARE_AI_MODEL") || "@cf/google/gemma-4-26b-a4b-it").trim();
-  const geminiKey = Deno.env.get("GEMINI_API_KEY");
-  if (Boolean(accountId) !== Boolean(cloudflareToken)) throw new Error("Configure juntos CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.");
+  const geminiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
+  if (Boolean(accountId) !== Boolean(cloudflareToken)) {
+    throw new Error("Configure juntos CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.");
+  }
   if (!cloudflareToken && !geminiKey) throw new Error("Nenhum provedor de IA está configurado.");
+
   const failures: string[] = [];
+  const retryableStatuses = new Set([500, 502, 504]);
+
   if (accountId && cloudflareToken) {
-    let detail = "falha não especificada";
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      await reserveAiSlot(supabase, 12.0);
-      let response: Response;
-      try {
-        response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + encodeURIComponent(accountId) + "/ai/v1/chat/completions", {
-          method: "POST",
-          headers: { "Authorization": "Bearer " + cloudflareToken, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            model: cloudflareModel,
-            messages: [{ role: "user", content: prompt }],
-            max_completion_tokens: maxOutputTokens,
-            temperature: 0.1,
-            chat_template_kwargs: { enable_thinking: false },
-          }),
-        });
-      } catch (error) {
-        detail = "falha de rede: " + String(error);
-        if (attempt < 2) { await sleep(12000); continue; }
-        break;
-      }
-      if (!response.ok) {
-        const message = (await response.text()).slice(0, 700);
-        detail = "HTTP " + response.status + ": " + message;
-        if (response.status === 429) {
-          try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
+    const circuitKey = "cloudflare:" + cloudflareModel;
+    const remaining = circuitRemaining(circuitKey);
+    if (remaining > 0) {
+      const reason = "Disjuntor aberto por mais " + Math.ceil(remaining / 1000) + "s.";
+      failures.push("Cloudflare " + cloudflareModel + ": " + reason);
+      await logAiAttempt(supabase, userId, {
+        provider: "cloudflare", model: cloudflareModel, operation,
+        status: "skipped", attempt: 0, error_message: reason,
+      });
+    } else {
+      let detail = "falha não especificada";
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        // Se o limitador global falhar, nenhuma IA é chamada: não contornamos o teto.
+        await reserveAiSlot(supabase, 12.0);
+        const startedAt = Date.now();
+        let response: Response;
+        try {
+          response = await fetch(
+            "https://api.cloudflare.com/client/v4/accounts/" + encodeURIComponent(accountId) + "/ai/v1/chat/completions",
+            {
+              method: "POST",
+              headers: {
+                "Authorization": "Bearer " + cloudflareToken,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                model: cloudflareModel,
+                messages: [{ role: "user", content: prompt }],
+                max_completion_tokens: maxOutputTokens,
+                temperature: 0.1,
+                chat_template_kwargs: { enable_thinking: false },
+              }),
+            },
+          );
+        } catch (error) {
+          detail = "falha de rede: " + String(error);
+          await logAiAttempt(supabase, userId, {
+            provider: "cloudflare", model: cloudflareModel, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            error_message: detail,
+          });
+          if (attempt < 2) {
+            await sleep(jitteredBackoffMs(attempt));
+            continue;
+          }
+          openCircuit(circuitKey, 90_000);
           break;
         }
-        if (response.status === 503) break;
-        if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
-        break;
+
+        if (!response.ok) {
+          const message = (await response.text()).slice(0, 700);
+          detail = "HTTP " + response.status + ": " + message;
+          await logAiAttempt(supabase, userId, {
+            provider: "cloudflare", model: cloudflareModel, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status, error_message: message,
+          });
+
+          if (response.status === 429) {
+            const dailyQuota = /daily|allocation|quota/i.test(message);
+            openCircuit(circuitKey, dailyQuota ? 3_600_000 : 60_000);
+            try {
+              await reserveAiSlot(supabase, 60.0);
+            } catch (cooldownError) {
+              console.warn("Falha ao aplicar cooldown global após HTTP 429:", cooldownError);
+            }
+            break;
+          }
+          if (response.status === 503) {
+            openCircuit(circuitKey, 90_000);
+            break;
+          }
+          if (retryableStatuses.has(response.status) && attempt < 2) {
+            const retryAfter = Number(response.headers.get("Retry-After")) * 1000;
+            await sleep(jitteredBackoffMs(
+              attempt, 12_000, 90_000,
+              Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+            ));
+            continue;
+          }
+          if (retryableStatuses.has(response.status)) openCircuit(circuitKey, 90_000);
+          break;
+        }
+
+        try {
+          const payload = await response.json();
+          const choices = payload.choices || [];
+          const firstChoice = choices.length ? choices[0] : {};
+          const message = firstChoice.message || {};
+          const content = message.content;
+          if (typeof content !== "string" || !content.trim()) throw new Error("resposta vazia");
+          if (jsonMode) validateModelJson(content);
+          resetCircuit(circuitKey);
+          await logAiAttempt(supabase, userId, {
+            provider: "cloudflare", model: cloudflareModel, operation,
+            status: "success", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status,
+          });
+          console.log("Cloudflare Workers AI respondeu com " + cloudflareModel + ".");
+          return content.trim();
+        } catch (error) {
+          detail = "resposta inválida: " + String(error);
+          await logAiAttempt(supabase, userId, {
+            provider: "cloudflare", model: cloudflareModel, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status, error_message: detail,
+          });
+          break;
+        }
       }
-      try {
-        const payload = await response.json();
-        const choices = payload.choices || [];
-        const firstChoice = choices.length ? choices[0] : {};
-        const message = firstChoice.message || {};
-        const content = message.content;
-        if (typeof content !== "string" || !content.trim()) throw new Error("resposta vazia");
-        if (jsonMode) validateModelJson(content);
-        console.log("Cloudflare Workers AI respondeu com " + cloudflareModel + ".");
-        return content.trim();
-      } catch (error) { detail = "resposta inválida: " + String(error); break; }
+      failures.push("Cloudflare " + cloudflareModel + ": " + detail);
+      console.warn("Workers AI falhou; acionando Gemini como contingência. " + detail);
     }
-    failures.push("Cloudflare " + cloudflareModel + ": " + detail);
-    console.warn("Workers AI falhou; acionando Gemini como contingência. " + detail);
   }
+
   if (geminiKey) {
     for (const model of GEMINI_MODELS) {
+      const circuitKey = "gemini:" + model;
+      const remaining = circuitRemaining(circuitKey);
+      if (remaining > 0) {
+        const reason = "Disjuntor aberto por mais " + Math.ceil(remaining / 1000) + "s.";
+        failures.push("Gemini " + model + ": " + reason);
+        await logAiAttempt(supabase, userId, {
+          provider: "gemini", model, operation,
+          status: "skipped", attempt: 0, error_message: reason,
+        });
+        continue;
+      }
+
       let detail = "falha não especificada";
       for (let attempt = 1; attempt <= 2; attempt++) {
         await reserveAiSlot(supabase, 12.0);
+        const startedAt = Date.now();
         let response: Response;
         try {
           const generationConfig: Record<string, unknown> = { maxOutputTokens };
           if (jsonMode) generationConfig.responseMimeType = "application/json";
-          response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent", {
-            method: "POST",
-            headers: { "x-goog-api-key": geminiKey, "Content-Type": "application/json" },
-            body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig }),
-          });
+          response = await fetch(
+            "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent",
+            {
+              method: "POST",
+              headers: { "x-goog-api-key": geminiKey, "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: prompt }] }],
+                generationConfig,
+              }),
+            },
+          );
         } catch (error) {
           detail = "falha de rede: " + String(error);
-          if (attempt < 2) { await sleep(12000); continue; }
+          await logAiAttempt(supabase, userId, {
+            provider: "gemini", model, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            error_message: detail,
+          });
+          if (attempt < 2) {
+            await sleep(jitteredBackoffMs(attempt));
+            continue;
+          }
+          openCircuit(circuitKey, 90_000);
           break;
         }
+
         if (!response.ok) {
           const message = (await response.text()).slice(0, 700);
           detail = "HTTP " + response.status + ": " + message;
+          await logAiAttempt(supabase, userId, {
+            provider: "gemini", model, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status, error_message: message,
+          });
           if (response.status === 429) {
-            try { await reserveAiSlot(supabase, 60.0); } catch (cooldownError) { console.warn("Falha ao aplicar cooldown de IA:", cooldownError); }
+            openCircuit(circuitKey, 60_000);
+            try {
+              await reserveAiSlot(supabase, 60.0);
+            } catch (cooldownError) {
+              console.warn("Falha ao aplicar cooldown de IA:", cooldownError);
+            }
             break;
           }
-          if (response.status === 503) break;
-          if ([500, 502, 504].includes(response.status) && attempt < 2) { await sleep(12000); continue; }
+          if (response.status === 503) {
+            openCircuit(circuitKey, 90_000);
+            break;
+          }
+          if (retryableStatuses.has(response.status) && attempt < 2) {
+            const retryAfter = Number(response.headers.get("Retry-After")) * 1000;
+            await sleep(jitteredBackoffMs(
+              attempt, 12_000, 90_000,
+              Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+            ));
+            continue;
+          }
+          if (retryableStatuses.has(response.status)) openCircuit(circuitKey, 90_000);
           break;
         }
+
         try {
           const payload = await response.json();
           const candidates = payload.candidates || [];
           const candidate = candidates.length ? candidates[0] : {};
           const parts = candidate.content && candidate.content.parts ? candidate.content.parts : [];
-          const content = parts.filter((part: any) => typeof part.text === "string" && !part.thought).map((part: any) => part.text).join("\n").trim();
+          const content = parts
+            .filter((part: any) => typeof part.text === "string" && !part.thought)
+            .map((part: any) => part.text)
+            .join("\n").trim();
           if (!content) throw new Error("resposta vazia");
           if (jsonMode) validateModelJson(content);
-          console.log("Gemini respondeu com o modelo " + model + ".");
+          resetCircuit(circuitKey);
+          await logAiAttempt(supabase, userId, {
+            provider: "gemini", model, operation,
+            status: "success", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status,
+          });
+          console.log("Gemini respondeu com " + model + ".");
           return content;
-        } catch (error) { detail = "resposta inválida: " + String(error); break; }
+        } catch (error) {
+          detail = "resposta inválida: " + String(error);
+          await logAiAttempt(supabase, userId, {
+            provider: "gemini", model, operation,
+            status: "error", attempt, duration_ms: Date.now() - startedAt,
+            http_status: response.status, error_message: detail,
+          });
+          break;
+        }
       }
       failures.push("Gemini " + model + ": " + detail);
       console.warn("Gemini " + model + " falhou: " + detail);
     }
   }
+
   throw new Error("Todos os provedores/modelos de IA configurados falharam. " + failures.join(" | "));
 }
 
@@ -409,7 +534,7 @@ ${JSON.stringify(compact)}
 
 Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}]}.`;
 
-      const raw = await callAI(supabase, prompt, 6000, true);
+      const raw = await callAI(supabase, prompt, 6000, true, userId, "theme_classification");
       const items = parseJsonResponse(raw);
       const batchMap = new Map<string, any>();
       for (const item of items) {
@@ -472,7 +597,7 @@ Responda somente JSON no formato {"items":[{"publication_id":"UUID","relevant":t
       });
       const summaryPrompt = `Elabore uma síntese personalizada da edição ${edition.edition_date} (${edition.edition_type === "extra" ? "EDIÇÃO EXTRA" : "edição regular"}) do Diário Oficial, Parte II — Poder Legislativo, para este usuário, considerando exclusivamente os temas e correspondências abaixo. Indique os assuntos que mais aparecem, sem inventar fatos. Escreva um único parágrafo institucional de 90 a 150 palavras.\n\nTEMAS DO USUÁRIO: ${JSON.stringify(themesForPrompt.map((t: any) => t.name))}\n\nDESTAQUES: ${JSON.stringify(topHighlights)}`;
       try {
-        summary = cleanText(await callAI(supabase, summaryPrompt, 1100, false), 2600);
+        summary = cleanText(await callAI(supabase, summaryPrompt, 1100, false, userId, "summary_synthesis"), 2600);
       } catch (summaryError) {
         console.warn("A classificação terminou, mas a síntese personalizada não foi gerada:", summaryError);
       }
