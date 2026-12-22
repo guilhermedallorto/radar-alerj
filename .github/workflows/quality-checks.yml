@@ -32,3 +32,13 @@ jobs:
 
       - name: Executar testes automatizados
         run: python -m unittest discover -s tests -v
+
+      - name: Preparar Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Verificar Edge Functions
+        run: |
+          deno check --no-lock supabase/functions/analyze-user-themes/index.ts
+          deno check --no-lock supabase/functions/ask-radar/index.ts
