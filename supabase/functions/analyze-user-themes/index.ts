@@ -29,11 +29,23 @@ async function sha256(value: string): Promise<string> {
 
 // Normaliza whitespace nas credenciais antes de montar URLs e cabeçalhos.
 async function reserveAiSlot(supabase: any, intervalSeconds = 12.0): Promise<void> {
-  const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
-  if (error) throw new Error("Não foi possível reservar o intervalo global da IA: " + error.message);
-  const reservation = Array.isArray(data) ? data[0] : data;
+  let reservation: unknown = null;
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { data, error } = await supabase.rpc("reserve_gemini_slot", { p_interval_seconds: intervalSeconds });
+    if (!error) {
+      reservation = Array.isArray(data) ? data[0] : data;
+      break;
+    }
+    lastError = error.message || String(error);
+    if (attempt < 3 && /timeout|57014|deadlock|lock|temporar|503|502|500/i.test(lastError)) {
+      await sleep(1500 * attempt);
+      continue;
+    }
+    throw new Error("Não foi possível reservar o intervalo global da IA após " + attempt + " tentativa(s): " + lastError);
+  }
   const reservedAt = Date.parse(String(reservation || ""));
-  if (!Number.isFinite(reservedAt)) throw new Error("Horário inválido retornado pelo Supabase.");
+  if (!Number.isFinite(reservedAt)) throw new Error("Horário inválido retornado pelo Supabase. " + lastError);
   const waitMs = reservedAt - Date.now();
   if (waitMs > 0) await sleep(waitMs);
 }
