@@ -1055,12 +1055,14 @@ def _log_ai_attempt(
     duration_ms: int | None = None,
     http_status: int | None = None,
     error_message: str | None = None,
+    user_id: str | None = None,
 ) -> None:
     """Registra somente metadados técnicos; nunca armazena prompts ou textos."""
     if SUPABASE_URL.startswith("https://example.supabase.co"):
         return
 
     payload: dict[str, Any] = {
+        "user_id": user_id,
         "provider": provider,
         "model": model,
         "operation": operation,
@@ -1099,6 +1101,7 @@ def ai_json(
     max_output_tokens: int = 8000,
     *,
     operation: str = "worker_ai",
+    user_id: str | None = None,
 ) -> dict[str, Any] | list[Any]:
     """
     Solicita JSON por Cloudflare e usa Gemini como contingência.
@@ -1123,7 +1126,7 @@ def ai_json(
             failures.append(f"Cloudflare {CLOUDFLARE_MODEL}: {reason}")
             _log_ai_attempt(
                 "cloudflare", CLOUDFLARE_MODEL, operation=operation,
-                status="skipped", attempt=0, error_message=reason,
+                status="skipped", attempt=0, error_message=reason, user_id=user_id,
             )
             print(f"Cloudflare temporariamente ignorada: {reason}.")
         else:
@@ -1166,7 +1169,7 @@ def ai_json(
                     _log_ai_attempt(
                         "cloudflare", CLOUDFLARE_MODEL, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        error_message=model_error,
+                        error_message=model_error, user_id=user_id,
                     )
                     if attempt < max_attempts:
                         wait_seconds = jittered_backoff(attempt, base_seconds=10, max_seconds=30)
@@ -1187,7 +1190,7 @@ def ai_json(
                     _log_ai_attempt(
                         "cloudflare", CLOUDFLARE_MODEL, operation=operation,
                         status="error", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code, error_message=detail,
+                        http_status=response.status_code, error_message=detail, user_id=user_id,
                     )
 
                     if response.status_code == 429:
@@ -1249,7 +1252,7 @@ def ai_json(
                     _log_ai_attempt(
                         "cloudflare", CLOUDFLARE_MODEL, operation=operation,
                         status="success", attempt=attempt, duration_ms=duration_ms,
-                        http_status=response.status_code,
+                        http_status=response.status_code, user_id=user_id,
                     )
                     print(f"Cloudflare Workers AI respondeu com o modelo {CLOUDFLARE_MODEL}.")
                     return parsed
@@ -1456,9 +1459,10 @@ def gemini_json(
     max_output_tokens: int = 8000,
     *,
     operation: str = "worker_ai",
+    user_id: str | None = None,
 ) -> dict[str, Any] | list[Any]:
     """Alias histórico; usa Cloudflare primeiro e Gemini como contingência."""
-    return ai_json(prompt, max_output_tokens, operation=operation)
+    return ai_json(prompt, max_output_tokens, operation=operation, user_id=user_id)
 
 
 def split_text_for_retry(text: str) -> tuple[str, str] | None:
@@ -1515,7 +1519,7 @@ RETORNE SOMENTE JSON no formato {{"items":[{{"page_start":1,"page_end":1,"type":
 TEXTO:
 {chunk['text']}"""
     try:
-        result = gemini_json(prompt, 16000)
+        result = gemini_json(prompt, 16000, operation="publication_extraction")
     except AIResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
@@ -1595,7 +1599,7 @@ Use somente as publicações listadas. Descreva os principais assuntos e tipos d
 
 PUBLICAÇÕES:
 {json.dumps(summaries, ensure_ascii=False)}"""
-    result = gemini_json(prompt, 1200)
+    result = gemini_json(prompt, 1200, operation="edition_summary")
     if isinstance(result, dict) and clean_str(result.get("summary")):
         return clean_str(result.get("summary"))
     return (
@@ -1740,6 +1744,7 @@ def classify_user_publication_batch(
     publications: list[dict[str, Any]],
     themes_for_prompt: list[dict[str, Any]],
     _retry_depth: int = 0,
+    user_id: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Classifica um lote e o divide se o JSON vier incompleto ou inválido."""
     compact = [
@@ -1768,7 +1773,7 @@ PUBLICAÇÕES DO LOTE:
 Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant":true,"matched_themes":["Tema exato"],"confidence":0.0,"justification":"...","summary":"..."}}]}}."""
 
     try:
-        parsed = gemini_json(prompt, 6000)
+        parsed = gemini_json(prompt, 6000, operation="user_theme_classification", user_id=user_id)
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
@@ -1802,10 +1807,10 @@ Responda somente JSON no formato {{"items":[{{"publication_id":"UUID","relevant"
                 f"(nível {_retry_depth + 1}/4)."
             )
             left = classify_user_publication_batch(
-                publications[:midpoint], themes_for_prompt, _retry_depth + 1
+                publications[:midpoint], themes_for_prompt, _retry_depth + 1, user_id
             )
             right = classify_user_publication_batch(
-                publications[midpoint:], themes_for_prompt, _retry_depth + 1
+                publications[midpoint:], themes_for_prompt, _retry_depth + 1, user_id
             )
             return {**left, **right}
         raise RuntimeError(
@@ -2214,7 +2219,7 @@ TEMAS DO USUÁRIO: {json.dumps([t['name'] for t in themes_for_prompt], ensure_as
 DESTAQUES: {json.dumps(highlights, ensure_ascii=False)}"""
 
                 try:
-                    summary_parsed = ai_json(summary_prompt, 1200)
+                    summary_parsed = ai_json(summary_prompt, 1200, operation="user_summary_synthesis", user_id=user_id)
 
                     if isinstance(summary_parsed, dict):
                         summary = clean_str(
