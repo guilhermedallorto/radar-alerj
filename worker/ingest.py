@@ -1441,7 +1441,12 @@ def ai_json(
         "Nenhum dos provedores/modelos de IA configurados conseguiu processar a solicitação. "
         + " | ".join(failures)
     )
-    if any("resposta inválida" in failure or "formato" in failure for failure in failures):
+    if any(
+        "resposta inválida" in failure
+        or "resposta JSON inválida" in failure
+        or "formato" in failure
+        for failure in failures
+    ):
         raise AIResponseFormatError(message)
     raise RuntimeError(message)
 
