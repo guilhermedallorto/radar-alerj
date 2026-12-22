@@ -22,6 +22,14 @@ function cleanText(value: unknown, max = 4000): string {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+function validateModelJson(text: string): void {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  const parsed = JSON.parse(cleaned);
+  if (Array.isArray(parsed)) return;
+  if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).items)) return;
+  throw new Error("O provedor não retornou o JSON estruturado esperado.");
+}
+
 async function sha256(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
