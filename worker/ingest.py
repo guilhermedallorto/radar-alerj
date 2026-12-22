@@ -2186,10 +2186,25 @@ def process_analysis_queue() -> None:
             "order": "updated_at.asc",
         })
 
+        # Erros transitórios (limite/indisponibilidade dos provedores ou
+        # timeout do RPC) também voltam à fila após uma janela de resfriamento.
+        # Isso evita que tarefas com status=error fiquem abandonadas para sempre.
+        retry_errors_before = (
+            now - timedelta(minutes=15)
+        ).isoformat()
+        retryable_error_rows = db_get_all("user_edition_analyses", {
+            "select": (
+                "id,user_id,edition_id,status,updated_at"
+            ),
+            "status": "eq.error",
+            "updated_at": f"lt.{retry_errors_before}",
+            "order": "updated_at.asc",
+        })
+
         # Evita processar a mesma tarefa duas vezes na mesma rodada.
         jobs_by_id: dict[str, dict[str, Any]] = {}
 
-        for job in queued_rows + stale_rows:
+        for job in queued_rows + stale_rows + retryable_error_rows:
             job_id = clean_str(job.get("id"))
             if job_id:
                 jobs_by_id[job_id] = job
