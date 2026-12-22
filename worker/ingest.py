@@ -920,24 +920,45 @@ def reserve_ai_slot(
     neste processo, nunca dentro de uma transação/PostgREST.
     """
     endpoint = f"{SUPABASE_URL}/rest/v1/rpc/reserve_gemini_slot"
-    response = requests.post(
-        endpoint,
-        headers=supabase_headers(),
-        json={"p_interval_seconds": interval_seconds},
-        timeout=(10, 30),
-    )
-    if not response.ok:
-        raise RuntimeError(
-            "Não foi possível reservar um intervalo para a API de IA "
-            f"no Supabase ({response.status_code}): {response.text[:1000]}"
-        )
+    last_error: Exception | None = None
+    reserved_at = None
+    for attempt in range(1, 4):
+        try:
+            response = requests.post(
+                endpoint,
+                headers=supabase_headers(),
+                json={"p_interval_seconds": interval_seconds},
+                timeout=(10, 45),
+            )
+            if not response.ok:
+                detail = response.text[:1000]
+                # Timeout/lock transitório no Postgres: repetir a reserva,
+                # sem chamar qualquer provedor fora do limitador global.
+                if response.status_code in {429, 500, 502, 503, 504} and attempt < 3:
+                    time.sleep(min(8, 2 ** attempt))
+                    continue
+                raise RuntimeError(
+                    "Não foi possível reservar um intervalo para a API de IA "
+                    f"no Supabase ({response.status_code}): {detail}"
+                )
+            reserved_at = response.json()
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_error = exc
+            if attempt < 3:
+                time.sleep(min(8, 2 ** attempt))
+                continue
+            raise RuntimeError(
+                f"Falha transitória ao reservar o intervalo global de IA após 3 tentativas: {exc}"
+            ) from exc
+    if reserved_at is None:
+        if last_error:
+            raise RuntimeError(f"Não foi possível reservar intervalo global de IA: {last_error}")
+        raise RuntimeError("O Supabase não retornou o horário reservado para a API de IA.")
     try:
-        reserved_at = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            "O Supabase não retornou o horário reservado para a API de IA."
-        ) from exc
-    wait_seconds = ai_slot_wait_seconds(reserved_at)
+        wait_seconds = ai_slot_wait_seconds(reserved_at)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("O Supabase retornou horário inválido para a reserva global de IA.") from exc
     if wait_seconds > 0:
         print(
             f"Horário global reservado; aguardando {wait_seconds:.1f}s "
@@ -2037,7 +2058,7 @@ TEMAS DO USUÁRIO: {json.dumps([t['name'] for t in themes_for_prompt], ensure_as
 DESTAQUES: {json.dumps(highlights, ensure_ascii=False)}"""
 
                 try:
-                    summary_parsed = gemini_json(summary_prompt, 1200)
+                    summary_parsed = ai_json(summary_prompt, 1200)
 
                     if isinstance(summary_parsed, dict):
                         summary = clean_str(
