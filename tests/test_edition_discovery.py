@@ -163,7 +163,7 @@ class EditionDiscoveryTests(unittest.TestCase):
         source = ("Parágrafo de conteúdo oficial com dados e dispositivos legais.\\n\\n" * 150)
         calls = []
 
-        def fake_gemini(prompt, max_output_tokens=8000):
+        def fake_gemini(prompt, max_output_tokens=8000, **kwargs):
             calls.append((len(prompt), max_output_tokens))
             if len(prompt) > 10000:
                 raise GeminiResponseFormatError(
