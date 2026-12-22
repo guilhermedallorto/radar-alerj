@@ -2,6 +2,10 @@ name: Radar ALERJ — análise temática em fila
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'worker/ingest.py'
+      - '.github/workflows/analysis-queue.yml'
 
   # Verificação periódica para recuperar tarefas que tenham ficado
   # em processamento caso uma execução anterior tenha sido interrompida.
@@ -40,6 +44,9 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_AI_MODEL: ${{ vars.CLOUDFLARE_AI_MODEL }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           EDITION_SCAN_MODE: analysis
         run: python worker/ingest.py
