@@ -129,7 +129,7 @@ jobs:
           from urllib.request import Request, urlopen
 
           base_url = os.environ["SUPABASE_URL"].rstrip("/")
-          secret = os.environ["SUPABASE_SECRET_KEY"]
+          secret = os.environ["SUPABASE_SECRET_KEY"].strip()
           raw_started_at = os.environ.get("RADAR_RUN_STARTED_AT", "").strip()
           if not raw_started_at:
               print(
@@ -149,9 +149,12 @@ jobs:
           older_than = (now - timedelta(minutes=1)).isoformat()
           headers = {
               "apikey": secret,
-              "Authorization": f"Bearer {secret}",
               "Accept": "application/json",
           }
+          # Novas chaves sb_secret_ não são JWTs e não devem ser enviadas
+          # no cabeçalho Authorization.
+          if not secret.startswith("sb_secret_"):
+              headers["Authorization"] = f"Bearer {secret}"
 
           params = urlencode([
               ("select", "id,started_at,edition_date,edition_type"),
