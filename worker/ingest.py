@@ -1491,7 +1491,7 @@ def ai_json(
         for failure in failures
     ):
         raise AIResponseFormatError(message)
-    raise RuntimeError(message)
+    raise AIProvidersUnavailableError(message)
 
 
 def gemini_json(
@@ -1535,6 +1535,7 @@ def classify_chunk(
     chunk: dict[str, Any],
     edition_date: str,
     _retry_depth: int = 0,
+    _provider_retry_depth: int = 0,
 ) -> list[dict[str, Any]]:
     """Segmenta o lote e recupera automaticamente respostas JSON truncadas."""
     prompt = f"""Você é um analista documental responsável por segmentar uma edição do Diário Oficial do Estado do Rio de Janeiro, Parte II — Poder Legislativo.
@@ -1560,6 +1561,22 @@ TEXTO:
 {chunk['text']}"""
     try:
         result = gemini_json(prompt, 16000, operation="publication_extraction")
+    except AIProvidersUnavailableError:
+        # Se todos os modelos sofrerem indisponibilidade transitória na mesma
+        # chamada, aguarda a expiração dos disjuntores e tenta o mesmo fragmento
+        # uma vez. Não descarta a página nem avança com lacunas silenciosas.
+        if _provider_retry_depth < 1:
+            print(
+                "Todos os provedores estão temporariamente indisponíveis. "
+                "Aguardando 95s para reabrir os circuitos e reprocessar "
+                f"as páginas {chunk.get('start_page')}–{chunk.get('end_page')}."
+            )
+            time.sleep(95)
+            return classify_chunk(
+                chunk, edition_date, _retry_depth,
+                _provider_retry_depth + 1,
+            )
+        raise
     except AIResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
