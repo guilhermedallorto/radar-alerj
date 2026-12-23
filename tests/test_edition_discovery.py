@@ -371,7 +371,8 @@ class EditionDiscoveryTests(unittest.TestCase):
                 )
             if "gemini-3.5-flash-lite" in url:
                 return FakeResponse(503, text='{"error":{"message":"temporary overload"}}')
-            if len(calls) == 3:
+            secondary_calls = sum("gemini-3.1-flash-lite" in item for item in calls)
+            if secondary_calls == 1:
                 return FakeResponse(200, payload=malformed)
             return FakeResponse(200, payload=valid)
 
@@ -380,8 +381,9 @@ class EditionDiscoveryTests(unittest.TestCase):
                 with patch("worker.ingest.CLOUDFLARE_QUOTA_EXHAUSTED", False):
                     with patch("worker.ingest.reserve_gemini_slot", return_value=None) as reserve:
                         with patch("worker.ingest.requests.post", side_effect=fake_post):
-                            with self.assertRaises(AIResponseFormatError):
-                                gemini_json("primeiro prompt")
+                            with patch("worker.ingest.time.sleep", return_value=None):
+                                with self.assertRaises(AIResponseFormatError):
+                                    gemini_json("primeiro prompt")
                             quota_flag = __import__(
                                 "worker.ingest",
                                 fromlist=["CLOUDFLARE_QUOTA_EXHAUSTED"],
@@ -444,6 +446,7 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
             ],

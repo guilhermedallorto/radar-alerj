@@ -54,7 +54,9 @@ MAX_USER_BATCH_CHARACTERS = 16000
 MAX_PUBLICATION_TEXT_CHARACTERS = 1600
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+).strip()
 if not SUPABASE_KEY:
     raise RuntimeError("Defina o secret SUPABASE_SECRET_KEY (preferencial) ou SUPABASE_SERVICE_ROLE_KEY (legado).")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
@@ -63,6 +65,7 @@ CLOUDFLARE_API_TOKEN = (os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip() or
 # Evita repetir chamadas após esgotamento explícito da cota diária gratuita.
 # O sinalizador dura somente este processo; a próxima execução volta a verificar.
 CLOUDFLARE_QUOTA_EXHAUSTED = False
+AI_TELEMETRY_DISABLED = False
 if bool(CLOUDFLARE_ACCOUNT_ID) != bool(CLOUDFLARE_API_TOKEN):
     raise RuntimeError("Configure juntos os secrets CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN.")
 if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) and not GEMINI_KEY:
@@ -790,11 +793,12 @@ def make_chunks(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def supabase_headers() -> dict[str, str]:
-    headers = {"apikey": SUPABASE_KEY, "Content-Type": "application/json"}
-    # As novas secret keys (sb_secret_...) não são JWTs e devem ir apenas em apikey.
-    # A chave legada service_role é JWT e, por compatibilidade, também vai em Authorization.
-    if not SUPABASE_KEY.startswith("sb_secret_"):
-        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    # Remove espaços/quebras de linha dos secrets e não envia sb_secret_ como
+    # Bearer JWT: as novas chaves secretas devem aparecer somente em apikey.
+    key = SUPABASE_KEY.strip()
+    headers = {"apikey": key, "Content-Type": "application/json"}
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {key}"
     return headers
 
 
@@ -981,6 +985,10 @@ class AIResponseFormatError(RuntimeError):
     """Resposta do modelo vazia, truncada ou incompatível com o JSON solicitado."""
 
 
+class AIProvidersUnavailableError(RuntimeError):
+    """Todos os provedores configurados estão temporariamente indisponíveis."""
+
+
 GeminiResponseFormatError = AIResponseFormatError
 
 
@@ -1058,7 +1066,8 @@ def _log_ai_attempt(
     user_id: str | None = None,
 ) -> None:
     """Registra somente metadados técnicos; nunca armazena prompts ou textos."""
-    if SUPABASE_URL.startswith("https://example.supabase.co"):
+    global AI_TELEMETRY_DISABLED
+    if AI_TELEMETRY_DISABLED or SUPABASE_URL.startswith("https://example.supabase.co"):
         return
 
     payload: dict[str, Any] = {
@@ -1086,11 +1095,20 @@ def _log_ai_attempt(
             timeout=(3, 8),
         )
         if not response.ok:
-            print(
-                "Aviso: não foi possível registrar telemetria de IA "
-                f"({response.status_code}): {response.text[:300]}",
-                file=sys.stderr,
-            )
+            if response.status_code in {401, 403}:
+                AI_TELEMETRY_DISABLED = True
+                print(
+                    "Aviso: telemetria de IA desativada nesta execução após rejeição "
+                    f"de autenticação do Supabase ({response.status_code}). "
+                    "Verifique SUPABASE_SECRET_KEY e o formato da chave.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "Aviso: não foi possível registrar telemetria de IA "
+                    f"({response.status_code}): {response.text[:300]}",
+                    file=sys.stderr,
+                )
     except Exception as exc:
         # Telemetria nunca pode interromper a coleta ou a análise temática.
         print(f"Aviso: falha não bloqueante ao registrar telemetria de IA: {exc}", file=sys.stderr)
@@ -1218,6 +1236,16 @@ def ai_json(
                         break
 
                     if response.status_code == 503:
+                        if attempt < max_attempts:
+                            wait_seconds = jittered_backoff(
+                                attempt, base_seconds=20, max_seconds=60
+                            )
+                            print(
+                                "Cloudflare Workers AI HTTP 503 (indisponibilidade temporária); "
+                                f"nova tentativa em {wait_seconds:.1f}s."
+                            )
+                            time.sleep(wait_seconds)
+                            continue
                         AI_CIRCUITS.trip(circuit_key, 90)
                         break
 
@@ -1367,6 +1395,22 @@ def ai_json(
                             )
                         break
                     if response.status_code == 503:
+                        if attempt < max_attempts:
+                            retry_after = (getattr(response, "headers", {}) or {}).get("Retry-After", "")
+                            try:
+                                retry_after_seconds = float(retry_after)
+                            except (TypeError, ValueError):
+                                retry_after_seconds = None
+                            wait_seconds = jittered_backoff(
+                                attempt, base_seconds=20, max_seconds=60,
+                                retry_after_seconds=retry_after_seconds,
+                            )
+                            print(
+                                f"Gemini HTTP 503 no modelo {model}; "
+                                f"nova tentativa em {wait_seconds:.1f}s."
+                            )
+                            time.sleep(wait_seconds)
+                            continue
                         AI_CIRCUITS.trip(circuit_key, 90)
                         break
                     if response.status_code in retryable_statuses:
@@ -1451,7 +1495,7 @@ def ai_json(
         for failure in failures
     ):
         raise AIResponseFormatError(message)
-    raise RuntimeError(message)
+    raise AIProvidersUnavailableError(message)
 
 
 def gemini_json(
@@ -1495,6 +1539,7 @@ def classify_chunk(
     chunk: dict[str, Any],
     edition_date: str,
     _retry_depth: int = 0,
+    _provider_retry_depth: int = 0,
 ) -> list[dict[str, Any]]:
     """Segmenta o lote e recupera automaticamente respostas JSON truncadas."""
     prompt = f"""Você é um analista documental responsável por segmentar uma edição do Diário Oficial do Estado do Rio de Janeiro, Parte II — Poder Legislativo.
@@ -1520,6 +1565,22 @@ TEXTO:
 {chunk['text']}"""
     try:
         result = gemini_json(prompt, 16000, operation="publication_extraction")
+    except AIProvidersUnavailableError:
+        # Se todos os modelos sofrerem indisponibilidade transitória na mesma
+        # chamada, aguarda a expiração dos disjuntores e tenta o mesmo fragmento
+        # uma vez. Não descarta a página nem avança com lacunas silenciosas.
+        if _provider_retry_depth < 1:
+            print(
+                "Todos os provedores estão temporariamente indisponíveis. "
+                "Aguardando 95s para reabrir os circuitos e reprocessar "
+                f"as páginas {chunk.get('start_page')}–{chunk.get('end_page')}."
+            )
+            time.sleep(95)
+            return classify_chunk(
+                chunk, edition_date, _retry_depth,
+                _provider_retry_depth + 1,
+            )
+        raise
     except AIResponseFormatError as exc:
         split = split_text_for_retry(str(chunk.get("text") or ""))
         if split and _retry_depth < 4:
