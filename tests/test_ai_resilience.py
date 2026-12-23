@@ -7,7 +7,7 @@ os.environ.setdefault("SUPABASE_SECRET_KEY", "test-only-placeholder")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-placeholder")
 
 from worker.ai_resilience import AI_CIRCUITS, CircuitBreakerRegistry, jittered_backoff
-from worker.ingest import AI_TELEMETRY_DISABLED, _log_ai_attempt, ai_json, supabase_headers
+from worker.ingest import AIProvidersUnavailableError, AI_TELEMETRY_DISABLED, _log_ai_attempt, ai_json, classify_chunk, supabase_headers
 
 
 class FakeResponse:
@@ -164,6 +164,22 @@ class AiResilienceTests(unittest.TestCase):
             _log_ai_attempt("gemini", "test-model", operation="test", status="error", attempt=2)
 
         self.assertEqual(post.call_count, 1)
+
+
+    def test_extraction_chunk_retries_after_all_providers_are_temporarily_unavailable(self):
+        with patch("worker.ingest.gemini_json", side_effect=[
+            AIProvidersUnavailableError("todos os modelos indisponíveis"),
+            {"items": []},
+        ]) as model_call, \\
+             patch("worker.ingest.time.sleep") as sleep:
+            result = classify_chunk(
+                {"start_page": 1, "end_page": 1, "text": "Texto da publicação"},
+                "2026-12-23",
+            )
+
+        self.assertEqual(result, [])
+        self.assertEqual(model_call.call_count, 2)
+        sleep.assert_called_once_with(95)
 
     def test_global_limiter_failure_never_bypasses_the_shared_gate(self):
         with patch("worker.ingest.CLOUDFLARE_ACCOUNT_ID", "test-account"), \
