@@ -985,6 +985,10 @@ class AIResponseFormatError(RuntimeError):
     """Resposta do modelo vazia, truncada ou incompatível com o JSON solicitado."""
 
 
+class AIProvidersUnavailableError(RuntimeError):
+    """Todos os provedores configurados estão temporariamente indisponíveis."""
+
+
 GeminiResponseFormatError = AIResponseFormatError
 
 
