@@ -1088,7 +1088,10 @@ def _log_ai_attempt(
     try:
         headers = supabase_headers()
         headers["Prefer"] = "return=minimal"
-        response = session.post(
+        # A sessão global usa User-Agent de navegador para o portal da IOERJ.
+        # Telemetria Supabase deve usar requests.post diretamente, sem esse
+        # identificador de navegador, pois autentica com chave administrativa.
+        response = requests.post(
             f"{SUPABASE_URL}/rest/v1/ai_processing_logs",
             headers=headers,
             json=payload,
