@@ -23,6 +23,7 @@ class FakeResponse:
 
 
 class AiResilienceTests(unittest.TestCase):
+    # Regression coverage for temporary provider outages and telemetry transport.
     def setUp(self):
         AI_CIRCUITS.clear()
 
