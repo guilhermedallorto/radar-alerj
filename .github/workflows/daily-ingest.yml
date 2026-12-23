@@ -1,11 +1,6 @@
 name: Radar ALERJ — coleta e verificação de edições
 
 on:
-  # Disparo pontual de recuperação da edição de 23/12/2026; será removido após a execução.
-  push:
-    branches: [main]
-    paths:
-      - '.github/dispatch-collection-once'
   # O agendamento passa a ser controlado pelo Supabase Cron.
   # O Supabase dispara este workflow via workflow_dispatch nos horários locais definidos.
   workflow_dispatch:
