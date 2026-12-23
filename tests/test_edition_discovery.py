@@ -371,7 +371,8 @@ class EditionDiscoveryTests(unittest.TestCase):
                 )
             if "gemini-3.5-flash-lite" in url:
                 return FakeResponse(503, text='{"error":{"message":"temporary overload"}}')
-            if len(calls) == 3:
+            secondary_calls = sum("gemini-3.1-flash-lite" in item for item in calls)
+            if secondary_calls == 1:
                 return FakeResponse(200, payload=malformed)
             return FakeResponse(200, payload=valid)
 
@@ -444,6 +445,7 @@ class EditionDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
             ],
