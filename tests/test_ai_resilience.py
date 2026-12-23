@@ -158,12 +158,14 @@ class AiResilienceTests(unittest.TestCase):
 
         with patch("worker.ingest.AI_TELEMETRY_DISABLED", False), \
              patch("worker.ingest.SUPABASE_URL", "https://project.supabase.co"), \
-             patch("worker.ingest.session.post", return_value=UnauthorizedResponse()) as post, \
+             patch("worker.ingest.requests.post", return_value=UnauthorizedResponse()) as post, \
+             patch("worker.ingest.session.post") as browser_post, \
              patch("worker.ingest.SUPABASE_KEY", "sb_secret_test-key"):
             _log_ai_attempt("gemini", "test-model", operation="test", status="error", attempt=1)
             _log_ai_attempt("gemini", "test-model", operation="test", status="error", attempt=2)
 
         self.assertEqual(post.call_count, 1)
+        browser_post.assert_not_called()
 
 
     def test_extraction_chunk_retries_after_all_providers_are_temporarily_unavailable(self):
