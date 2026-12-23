@@ -381,8 +381,9 @@ class EditionDiscoveryTests(unittest.TestCase):
                 with patch("worker.ingest.CLOUDFLARE_QUOTA_EXHAUSTED", False):
                     with patch("worker.ingest.reserve_gemini_slot", return_value=None) as reserve:
                         with patch("worker.ingest.requests.post", side_effect=fake_post):
-                            with self.assertRaises(AIResponseFormatError):
-                                gemini_json("primeiro prompt")
+                            with patch("worker.ingest.time.sleep", return_value=None):
+                                with self.assertRaises(AIResponseFormatError):
+                                    gemini_json("primeiro prompt")
                             quota_flag = __import__(
                                 "worker.ingest",
                                 fromlist=["CLOUDFLARE_QUOTA_EXHAUSTED"],
